@@ -7,12 +7,12 @@ const controllerWindowId = params.get("controllerWindowId")
 
 let myTabId = null;
 let panes = [
-  { id: 0, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 },
-  { id: 1, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 },
-  { id: 2, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 },
-  { id: 3, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 },
-  { id: 4, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 },
-  { id: 5, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 }
+  { id: 0, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 },
+  { id: 1, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 },
+  { id: 2, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 },
+  { id: 3, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 },
+  { id: 4, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 },
+  { id: 5, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 }
 ];
 
 let promoteTargets = [0, 1, 2];
@@ -23,6 +23,10 @@ const gridContainer = document.getElementById("grid-container");
 const layoutSelect = document.getElementById("layout-preset");
 const reflowToggle = document.getElementById("reflow-toggle");
 const modal = document.getElementById("tab-picker-modal");
+
+function makeEmptyPane(id) {
+  return { id, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 };
+}
 
 async function init() {
   const selfTab = await api.tabs.getCurrent?.();
@@ -61,6 +65,10 @@ function handleControllerMessages(msg) {
       }
       renderGrid();
     }
+  } else if (msg.type === "TILE_WINDOWS_FROM_WINDOW") {
+    syncTileWindows({ forceRefreshWindows: true });
+  } else if (msg.type === "CONTROLLER_TAB_READY") {
+    notifyActiveLayoutTabs();
   }
 }
 
@@ -101,7 +109,7 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
       promoteTargets,
       paneCount: panes.length,
       muted: Boolean(p.muted),
-      volume: typeof p.volume === "number" ? p.volume : 1
+      volume: typeof p.volume === "number" ? p.volume : (p.muted ? 0 : 1)
     }
   }));
 
@@ -203,12 +211,7 @@ function renderGrid() {
     removeFromLayoutBtn.title = "Remove from Layout (Keep Window Open)";
     removeFromLayoutBtn.onclick = async () => {
       const removedTabId = pane.tabId;
-      pane.tabId = null;
-      pane.windowId = null;
-      pane.title = "";
-      pane.url = "";
-      pane.muted = false;
-      pane.volume = 1;
+      panes[index] = makeEmptyPane(index);
       renderGrid();
       if (removedTabId) {
         await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: removedTabId }).catch(() => {});
@@ -322,8 +325,8 @@ async function openTabPicker(paneIndex) {
       targetPane.windowId = tab.windowId;
       targetPane.title = tab.title;
       targetPane.url = tab.url;
-      targetPane.muted = false;
-      targetPane.volume = 1;
+      targetPane.muted = true;
+      targetPane.volume = 0;
       modal.close();
       renderGrid();
       if (previousTabId && !wasSameTab) {
@@ -343,6 +346,8 @@ function setMuteAll(muted) {
     pane.muted = Boolean(muted);
     if (!muted && (pane.volume == null || pane.volume === 0)) {
       pane.volume = 1;
+    } else if (muted) {
+      pane.volume = 0;
     }
     api.runtime.sendMessage({
       type: "SET_TAB_MUTE",
@@ -365,7 +370,7 @@ function bindGlobalEvents() {
       val === "hero-stack" ? 6 :
       (val === "1x2" || val === "2x1") ? 2 : 4;
     while (panes.length < requiredCount) {
-      panes.push({ id: panes.length, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 });
+      panes.push(makeEmptyPane(panes.length));
     }
     updatePromoteDropdowns();
     renderGrid();
@@ -379,7 +384,7 @@ function bindGlobalEvents() {
   }
 
   document.getElementById("btn-add-pane").onclick = async () => {
-    panes.push({ id: panes.length, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 });
+    panes.push(makeEmptyPane(panes.length));
     gridContainer.style.gridTemplateColumns = `repeat(${Math.ceil(Math.sqrt(panes.length))}, 1fr)`;
     gridContainer.style.gridTemplateRows = "";
     updatePromoteDropdowns();
@@ -412,16 +417,11 @@ function bindGlobalEvents() {
 
   document.getElementById("btn-unload-all").onclick = async () => {
     const removedTabIds = [];
-    panes.forEach((pane) => {
+    panes.forEach((pane, idx) => {
       if (pane.tabId) {
         removedTabIds.push(pane.tabId);
       }
-      pane.tabId = null;
-      pane.windowId = null;
-      pane.title = "";
-      pane.url = "";
-      pane.muted = false;
-      pane.volume = 1;
+      panes[idx] = makeEmptyPane(idx);
     });
     renderGrid();
     for (const tabId of removedTabIds) {

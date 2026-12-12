@@ -1,6 +1,7 @@
 const api = globalThis.browser ?? globalThis.chrome;
 
 let activeLayoutTabIds = new Set();
+let activePaneOverlays = new Map();
 let controllerTabId = null;
 let tilingPromise = Promise.resolve();
 
@@ -35,23 +36,44 @@ async function getCachedNormalWindows(forceRefresh = false) {
   return windowCache.windows.map((w) => ({ ...w }));
 }
 
+async function openOrFocusControllerTab(callerTab) {
+  const baseUrl = api.runtime.getURL("grid.html");
+
+  if (controllerTabId != null) {
+    try {
+      const existing = await api.tabs.get(controllerTabId);
+      if (existing?.id != null) {
+        await api.tabs.update(existing.id, { active: true }).catch(() => {});
+        if (existing.windowId != null) {
+          await api.windows.update(existing.windowId, { focused: true }).catch(() => {});
+        }
+        return existing;
+      }
+    } catch (_) {
+      controllerTabId = null;
+    }
+  }
+
+  const url = callerTab?.windowId != null
+    ? `${baseUrl}?controllerWindowId=${callerTab.windowId}`
+    : baseUrl;
+
+  const createProps = { url };
+  if (callerTab?.windowId != null) {
+    createProps.windowId = callerTab.windowId;
+  }
+
+  const created = await api.tabs.create(createProps);
+  if (created?.id != null) {
+    controllerTabId = created.id;
+  }
+  return created;
+}
+
 if (api.action?.onClicked) {
   api.action.onClicked.addListener(async (tab) => {
     try {
-      const baseUrl = api.runtime.getURL("grid.html");
-      const url = tab?.windowId != null
-        ? `${baseUrl}?controllerWindowId=${tab.windowId}`
-        : baseUrl;
-
-      const createProps = { url };
-      if (tab?.windowId != null) {
-        createProps.windowId = tab.windowId;
-      }
-
-      const created = await api.tabs.create(createProps);
-      if (created?.id != null) {
-        controllerTabId = created.id;
-      }
+      await openOrFocusControllerTab(tab);
     } catch (err) {
       console.error("[VideoWall] Failed to open controller tab:", err);
     }
@@ -79,29 +101,68 @@ async function ensureContentScript(tabId, skipIfPingOk = true) {
 }
 
 async function setTabMaximizedState(tabId, enabled, overlay = null) {
+  if (enabled) {
+    activeLayoutTabIds.add(tabId);
+    if (overlay) {
+      activePaneOverlays.set(tabId, overlay);
+    } else if (!activePaneOverlays.has(tabId)) {
+      activePaneOverlays.set(tabId, { muted: true, volume: 0 });
+    }
+  } else {
+    activeLayoutTabIds.delete(tabId);
+    activePaneOverlays.delete(tabId);
+  }
+
   const ok = await ensureContentScript(tabId, true);
   if (!ok) return;
+
+  const effectiveOverlay = enabled
+    ? (overlay || activePaneOverlays.get(tabId) || { muted: true, volume: 0 })
+    : null;
+
   await api.tabs.sendMessage(tabId, {
     type: "SET_MAXIMIZED",
     enabled: Boolean(enabled),
-    overlay
+    overlay: effectiveOverlay
   }).catch(() => {});
 }
 
 async function syncMaximizedTabs(nextActiveTabIds) {
   const nextSet = new Set(nextActiveTabIds.filter((id) => id != null));
 
-  for (const prevId of activeLayoutTabIds) {
+  for (const prevId of Array.from(activeLayoutTabIds)) {
     if (!nextSet.has(prevId)) {
       await setTabMaximizedState(prevId, false);
     }
   }
 
   for (const tabId of nextSet) {
-    await setTabMaximizedState(tabId, true);
+    const existingOverlay = activePaneOverlays.get(tabId) || { muted: true, volume: 0 };
+    await setTabMaximizedState(tabId, true, existingOverlay);
   }
 
   activeLayoutTabIds = nextSet;
+}
+
+if (api.tabs?.onUpdated) {
+  api.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
+    if (tabId === controllerTabId && changeInfo.status === "complete") {
+      api.tabs.sendMessage(controllerTabId, { type: "CONTROLLER_TAB_READY" }).catch(() => {});
+      return;
+    }
+
+    if (!activeLayoutTabIds.has(tabId)) return;
+
+    if (changeInfo.status === "complete" || changeInfo.url) {
+      const overlay = activePaneOverlays.get(tabId) || { muted: true, volume: 0 };
+      await ensureContentScript(tabId, false);
+      await api.tabs.sendMessage(tabId, {
+        type: "SET_MAXIMIZED",
+        enabled: true,
+        overlay
+      }).catch(() => {});
+    }
+  });
 }
 
 async function checkSingleTabForVideo(tab) {
@@ -425,7 +486,8 @@ function runTilePanesSerialized(msg) {
 
       const isAdded = addedSet.has(slot.tabId);
       const winId = await moveTabToWindowSlot(slot.tabId, slot.windowId, rect, allWins, isAdded);
-      await setTabMaximizedState(slot.tabId, true, slot.overlay || null);
+      const overlay = slot.overlay || { muted: true, volume: 0 };
+      await setTabMaximizedState(slot.tabId, true, overlay);
       updated.push({
         paneIndex: slot.paneIndex,
         tabId: slot.tabId,
@@ -452,11 +514,23 @@ api.runtime.onMessage.addListener((msg, sender) => {
     return false;
   }
 
-  if (msg.type === "PROMOTE_FROM_WINDOW" || msg.type === "WINDOW_AUDIO_CHANGED") {
+  if (
+    msg.type === "PROMOTE_FROM_WINDOW" ||
+    msg.type === "WINDOW_AUDIO_CHANGED" ||
+    msg.type === "TILE_WINDOWS_FROM_WINDOW"
+  ) {
     const payload = {
       ...msg,
       sourceTabId: sender?.tab?.id ?? null
     };
+    if (msg.type === "WINDOW_AUDIO_CHANGED" && sender?.tab?.id != null) {
+      const prev = activePaneOverlays.get(sender.tab.id) || {};
+      activePaneOverlays.set(sender.tab.id, {
+        ...prev,
+        muted: Boolean(msg.muted),
+        volume: typeof msg.volume === "number" ? msg.volume : (msg.muted ? 0 : 1)
+      });
+    }
     if (controllerTabId != null) {
       api.tabs.sendMessage(controllerTabId, payload).catch(() => {});
     } else {
@@ -493,6 +567,13 @@ api.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === "SET_TAB_MUTE" && msg.tabId) {
     return (async () => {
       const muted = Boolean(msg.muted);
+      const prev = activePaneOverlays.get(msg.tabId) || {};
+      activePaneOverlays.set(msg.tabId, {
+        ...prev,
+        muted,
+        volume: muted ? 0 : (prev.volume > 0 ? prev.volume : 1)
+      });
+
       await ensureContentScript(msg.tabId, true);
 
       await api.tabs.sendMessage(msg.tabId, {
@@ -529,7 +610,6 @@ api.runtime.onMessage.addListener((msg, sender) => {
 
   if (msg.type === "UNMAXIMIZE_TAB" && msg.tabId) {
     return (async () => {
-      activeLayoutTabIds.delete(msg.tabId);
       await setTabMaximizedState(msg.tabId, false);
       return { ok: true };
     })();

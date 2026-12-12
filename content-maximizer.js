@@ -3,18 +3,19 @@
   globalThis.__VW_MAXIMIZER_LOADED__ = true;
 
   const api = globalThis.browser ?? globalThis.chrome;
-  let desiredMuted = null;
-  let desiredVolume = null;
-  let isLayoutMaximized = false;
+  let desiredMuted = true;
+  let desiredVolume = 0;
+  let isPaneMaximized = false;
+  let isInActiveLayout = false;
   let rafId = null;
   let isApplying = false;
 
   let overlayConfig = {
     paneIndex: 0,
     promoteTargets: [0, 1, 2],
-    paneCount: 4,
-    muted: false,
-    volume: 1
+    paneCount: 6,
+    muted: true,
+    volume: 0
   };
 
   const STYLE_ID = "vw-max-style";
@@ -69,7 +70,7 @@
     }
   }
 
-  function restorePrunedNodes() {
+  function restorePrunedNodes(keepHud = false) {
     document.querySelectorAll(`[${PRUNED_ATTR}]`).forEach((el) => {
       el.removeAttribute(PRUNED_ATTR);
       el.style.removeProperty("display");
@@ -81,111 +82,97 @@
     document.querySelectorAll("video.vw-max-video").forEach((v) => {
       v.classList.remove("vw-max-video");
     });
-    document.getElementById(STYLE_ID)?.remove();
-    document.getElementById(HUD_ID)?.remove();
-  }
-
-  function renderHud(videoEl) {
-    if (!isLayoutMaximized || window.self !== window.top) return;
-
-    let hud = document.getElementById(HUD_ID);
-    if (!hud) {
-      hud = document.createElement("div");
-      hud.id = HUD_ID;
-      document.documentElement.appendChild(hud);
-    }
-
-    const muted = desiredMuted !== null ? desiredMuted : Boolean(videoEl?.muted ?? overlayConfig.muted);
-    const vol = desiredVolume !== null ? desiredVolume : (typeof videoEl?.volume === "number" ? videoEl.volume : overlayConfig.volume);
-
-    hud.textContent = "";
-
-    const left = document.createElement("div");
-    left.className = "vw-row";
-
-    const badge = document.createElement("span");
-    badge.className = "vw-badge";
-    badge.textContent = `P${(overlayConfig.paneIndex ?? 0) + 1}`;
-    left.appendChild(badge);
-
-    const targets = Array.isArray(overlayConfig.promoteTargets) ? overlayConfig.promoteTargets : [0, 1, 2];
-    const paneCount = overlayConfig.paneCount ?? 4;
-
-    targets.forEach((targetIdx) => {
-      if (targetIdx < paneCount && targetIdx !== overlayConfig.paneIndex) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "vw-btn vw-promote";
-        btn.textContent = `⇄ P${targetIdx + 1}`;
-        btn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          api.runtime.sendMessage({
-            type: "PROMOTE_FROM_WINDOW",
-            sourcePaneIndex: overlayConfig.paneIndex,
-            targetPaneIndex: targetIdx
-          }).catch(() => {});
-        });
-        left.appendChild(btn);
+    const style = document.getElementById(STYLE_ID);
+    if (style) {
+      if (keepHud) {
+        style.dataset.vwMaxRules = "";
+        injectHudStyle();
+      } else {
+        style.remove();
       }
-    });
-
-    const right = document.createElement("div");
-    right.className = "vw-row";
-
-    const muteBtn = document.createElement("button");
-    muteBtn.type = "button";
-    muteBtn.className = "vw-btn";
-    muteBtn.textContent = muted ? "🔇" : "🔊";
-
-    const slider = document.createElement("input");
-    slider.type = "range";
-    slider.min = "0";
-    slider.max = "1";
-    slider.step = "0.02";
-    slider.className = "vw-slider";
-    slider.value = String(muted ? 0 : vol);
-
-    muteBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const nextMuted = !muted;
-      const nextVol = !nextMuted && vol === 0 ? 1 : vol;
-      desiredMuted = nextMuted;
-      desiredVolume = nextVol;
-      applyAudio(nextMuted, nextVol);
-      renderHud(videoEl);
-      api.runtime.sendMessage({
-        type: "WINDOW_AUDIO_CHANGED",
-        paneIndex: overlayConfig.paneIndex,
-        muted: nextMuted,
-        volume: nextVol
-      }).catch(() => {});
-    });
-
-    slider.addEventListener("input", (e) => {
-      e.stopPropagation();
-      const val = parseFloat(e.target.value);
-      const nowMuted = val <= 0.001;
-      desiredMuted = nowMuted;
-      desiredVolume = val;
-      applyAudio(nowMuted, val);
-      muteBtn.textContent = nowMuted ? "🔇" : "🔊";
-      api.runtime.sendMessage({
-        type: "WINDOW_AUDIO_CHANGED",
-        paneIndex: overlayConfig.paneIndex,
-        muted: nowMuted,
-        volume: val
-      }).catch(() => {});
-    });
-
-    right.append(muteBtn, slider);
-    hud.append(left, right);
+    }
+    if (!keepHud) {
+      document.getElementById(HUD_ID)?.remove();
+    }
   }
 
-  function injectStyle() {
-    if (document.getElementById(STYLE_ID)) return;
-    const style = document.createElement("style");
-    style.id = STYLE_ID;
+  function injectHudStyle() {
+    let style = document.getElementById(STYLE_ID);
+    if (!style) {
+      style = document.createElement("style");
+      style.id = STYLE_ID;
+      (document.head || document.documentElement).appendChild(style);
+    }
+    if (style.dataset.vwHudRules === "1") return;
+    style.dataset.vwHudRules = "1";
     style.textContent = `
+      #${HUD_ID} {
+        position: fixed !important;
+        top: 10px !important;
+        left: 10px !important;
+        right: 10px !important;
+        display: flex !important;
+        justify-content: space-between !important;
+        align-items: center !important;
+        gap: 8px !important;
+        padding: 6px 10px !important;
+        background: rgba(15, 15, 18, 0.92) !important;
+        border: 1px solid rgba(255, 255, 255, 0.2) !important;
+        border-radius: 6px !important;
+        z-index: 2147483647 !important;
+        opacity: 0 !important;
+        transition: opacity 0.14s ease !important;
+        pointer-events: auto !important;
+        font-family: system-ui, sans-serif !important;
+      }
+
+      html:hover #${HUD_ID},
+      #${HUD_ID}:hover,
+      #${HUD_ID}:focus-within {
+        opacity: 1 !important;
+      }
+
+      .vw-row {
+        display: flex !important;
+        align-items: center !important;
+        flex-wrap: wrap !important;
+        gap: 6px !important;
+      }
+
+      .vw-badge {
+        background: rgba(59, 130, 246, 0.28) !important;
+        color: #bfdbfe !important;
+        font-size: 11px !important;
+        font-weight: 700 !important;
+        padding: 2px 7px !important;
+        border-radius: 4px !important;
+      }
+
+      .vw-btn {
+        background: rgba(39, 39, 42, 0.95) !important;
+        color: #f4f4f5 !important;
+        border: 1px solid rgba(161, 161, 170, 0.4) !important;
+        border-radius: 4px !important;
+        padding: 3px 8px !important;
+        font-size: 12px !important;
+        font-weight: 600 !important;
+        cursor: pointer !important;
+      }
+
+      .vw-promote {
+        background: rgba(37, 99, 235, 0.92) !important;
+      }
+
+      .vw-slider {
+        width: 84px !important;
+        accent-color: #3b82f6 !important;
+        cursor: pointer !important;
+      }
+    ` + (style.dataset.vwMaxRules === "1" ? getMaximizedCssRules() : "");
+  }
+
+  function getMaximizedCssRules() {
+    return `
       html, body {
         margin: 0 !important;
         padding: 0 !important;
@@ -227,82 +214,186 @@
         background: #000 !important;
         z-index: 2147483640 !important;
       }
-
-      #${HUD_ID} {
-        position: fixed !important;
-        top: 10px !important;
-        left: 10px !important;
-        right: 10px !important;
-        display: flex !important;
-        justify-content: space-between !important;
-        align-items: center !important;
-        padding: 6px 10px !important;
-        background: rgba(15, 15, 18, 0.9) !important;
-        border: 1px solid rgba(255, 255, 255, 0.2) !important;
-        border-radius: 6px !important;
-        z-index: 2147483647 !important;
-        opacity: 0 !important;
-        transition: opacity 0.14s ease !important;
-        pointer-events: auto !important;
-        font-family: system-ui, sans-serif !important;
-      }
-
-      html:hover #${HUD_ID},
-      #${HUD_ID}:hover,
-      #${HUD_ID}:focus-within {
-        opacity: 1 !important;
-      }
-
-      .vw-row {
-        display: flex !important;
-        align-items: center !important;
-        gap: 6px !important;
-      }
-
-      .vw-badge {
-        background: rgba(59, 130, 246, 0.28) !important;
-        color: #bfdbfe !important;
-        font-size: 11px !important;
-        font-weight: 700 !important;
-        padding: 2px 7px !important;
-        border-radius: 4px !important;
-      }
-
-      .vw-btn {
-        background: rgba(39, 39, 42, 0.95) !important;
-        color: #f4f4f5 !important;
-        border: 1px solid rgba(161, 161, 170, 0.4) !important;
-        border-radius: 4px !important;
-        padding: 3px 8px !important;
-        font-size: 12px !important;
-        font-weight: 600 !important;
-        cursor: pointer !important;
-      }
-
-      .vw-promote {
-        background: rgba(37, 99, 235, 0.92) !important;
-      }
-
-      .vw-slider {
-        width: 84px !important;
-        accent-color: #3b82f6 !important;
-        cursor: pointer !important;
-      }
     `;
-    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function injectMaximizedStyle() {
+    injectHudStyle();
+    const style = document.getElementById(STYLE_ID);
+    if (!style || style.dataset.vwMaxRules === "1") return;
+    style.dataset.vwMaxRules = "1";
+    style.textContent += getMaximizedCssRules();
+  }
+
+  function renderHud(videoEl) {
+    if (window.self !== window.top) return;
+    if (!isInActiveLayout && !isPaneMaximized) return;
+
+    injectHudStyle();
+
+    let hud = document.getElementById(HUD_ID);
+    if (!hud) {
+      hud = document.createElement("div");
+      hud.id = HUD_ID;
+      document.documentElement.appendChild(hud);
+    }
+
+    const muted = Boolean(desiredMuted);
+    const vol = muted ? 0 : (typeof desiredVolume === "number" ? desiredVolume : 1);
+
+    hud.textContent = "";
+
+    const left = document.createElement("div");
+    left.className = "vw-row";
+
+    const badge = document.createElement("span");
+    badge.className = "vw-badge";
+    badge.textContent = `P${(overlayConfig.paneIndex ?? 0) + 1}`;
+    left.appendChild(badge);
+
+    const targets = Array.isArray(overlayConfig.promoteTargets) ? overlayConfig.promoteTargets : [0, 1, 2];
+    const paneCount = overlayConfig.paneCount ?? 6;
+
+    targets.forEach((targetIdx) => {
+      if (targetIdx < paneCount && targetIdx !== overlayConfig.paneIndex) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "vw-btn vw-promote";
+        btn.textContent = `⇄ P${targetIdx + 1}`;
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          api.runtime.sendMessage({
+            type: "PROMOTE_FROM_WINDOW",
+            sourcePaneIndex: overlayConfig.paneIndex,
+            targetPaneIndex: targetIdx
+          }).catch(() => {});
+        });
+        left.appendChild(btn);
+      }
+    });
+
+    const maxToggleBtn = document.createElement("button");
+    maxToggleBtn.type = "button";
+    maxToggleBtn.className = "vw-btn";
+    maxToggleBtn.textContent = isPaneMaximized ? "🗗" : "⛶";
+    maxToggleBtn.title = isPaneMaximized ? "Unmaximize Pane" : "Maximize Pane";
+    maxToggleBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (isPaneMaximized) {
+        isPaneMaximized = false;
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        restorePrunedNodes(true);
+        applyAudio(desiredMuted, desiredVolume);
+        renderHud(findLargestVideo());
+      } else {
+        isPaneMaximized = true;
+        applyMaximize();
+      }
+    });
+
+    const tileBtn = document.createElement("button");
+    tileBtn.type = "button";
+    tileBtn.className = "vw-btn";
+    tileBtn.textContent = "🪟 Tile";
+    tileBtn.title = "Tile Windows";
+    tileBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      api.runtime.sendMessage({
+        type: "TILE_WINDOWS_FROM_WINDOW",
+        sourcePaneIndex: overlayConfig.paneIndex
+      }).catch(() => {});
+    });
+
+    left.append(maxToggleBtn, tileBtn);
+
+    const right = document.createElement("div");
+    right.className = "vw-row";
+
+    const muteBtn = document.createElement("button");
+    muteBtn.type = "button";
+    muteBtn.className = "vw-btn";
+    muteBtn.textContent = muted ? "🔇" : "🔊";
+
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = "0";
+    slider.max = "1";
+    slider.step = "0.02";
+    slider.className = "vw-slider";
+    slider.value = String(vol);
+
+    muteBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const nextMuted = !muted;
+      const nextVol = !nextMuted && vol === 0 ? 1 : (nextMuted ? 0 : vol);
+      desiredMuted = nextMuted;
+      desiredVolume = nextVol;
+      applyAudio(nextMuted, nextVol);
+      renderHud(videoEl);
+      api.runtime.sendMessage({
+        type: "WINDOW_AUDIO_CHANGED",
+        paneIndex: overlayConfig.paneIndex,
+        muted: nextMuted,
+        volume: nextVol
+      }).catch(() => {});
+    });
+
+    slider.addEventListener("input", (e) => {
+      e.stopPropagation();
+      const val = parseFloat(e.target.value);
+      const nowMuted = val <= 0.001;
+      desiredMuted = nowMuted;
+      desiredVolume = nowMuted ? 0 : val;
+      applyAudio(nowMuted, val);
+      muteBtn.textContent = nowMuted ? "🔇" : "🔊";
+      api.runtime.sendMessage({
+        type: "WINDOW_AUDIO_CHANGED",
+        paneIndex: overlayConfig.paneIndex,
+        muted: nowMuted,
+        volume: nowMuted ? 0 : val
+      }).catch(() => {});
+    });
+
+    right.append(muteBtn, slider);
+    hud.append(left, right);
+  }
+
+  function applyAudio(muted, volume = null) {
+    const isMuted = Boolean(muted);
+    const videos = document.querySelectorAll("video, video#chat-player_html5_api, .vjs-tech");
+    for (const v of videos) {
+      if (v.tagName !== "VIDEO") continue;
+      if (isMuted) {
+        v.muted = true;
+        v.defaultMuted = true;
+        v.volume = 0;
+      } else {
+        v.muted = false;
+        v.defaultMuted = false;
+        if (typeof volume === "number" && !Number.isNaN(volume)) {
+          v.volume = Math.max(0, Math.min(1, volume));
+        }
+        if (v.volume === 0) v.volume = 1;
+      }
+    }
   }
 
   function applyMaximize() {
-    if (!isLayoutMaximized || isApplying) return;
+    if (!isPaneMaximized || isApplying) return;
     isApplying = true;
     try {
+      applyAudio(desiredMuted, desiredVolume);
       const videoEl = findLargestVideo();
-      if (!videoEl) return;
-
-      injectStyle();
-      markChain(videoEl);
-      pruneNonChainNodes(document.body);
-      videoEl.classList.add("vw-max-video");
+      injectMaximizedStyle();
+      if (videoEl) {
+        markChain(videoEl);
+        pruneNonChainNodes(document.body);
+        videoEl.classList.add("vw-max-video");
+        applyAudio(desiredMuted, desiredVolume);
+      }
       renderHud(videoEl);
     } finally {
       isApplying = false;
@@ -310,23 +401,11 @@
   }
 
   function scheduleMaximize() {
-    if (!isLayoutMaximized || isApplying || rafId) return;
+    if (!isPaneMaximized || isApplying || rafId) return;
     rafId = requestAnimationFrame(() => {
       rafId = null;
       applyMaximize();
     });
-  }
-
-  function applyAudio(muted, volume = null) {
-    const videos = document.querySelectorAll("video, video#chat-player_html5_api, .vjs-tech");
-    for (const v of videos) {
-      if (v.tagName !== "VIDEO") continue;
-      if (typeof volume === "number" && !Number.isNaN(volume)) {
-        v.volume = Math.max(0, Math.min(1, volume));
-      }
-      v.muted = Boolean(muted);
-      if (!muted && v.volume === 0) v.volume = 1;
-    }
   }
 
   api.runtime.onMessage.addListener((msg) => {
@@ -339,33 +418,40 @@
     }
     if (msg.type === "SET_MAXIMIZED") {
       if (msg.enabled) {
-        isLayoutMaximized = true;
+        isInActiveLayout = true;
+        isPaneMaximized = true;
         if (msg.overlay) {
+          const nextMuted = msg.overlay.muted !== undefined ? Boolean(msg.overlay.muted) : true;
+          const nextVol = typeof msg.overlay.volume === "number"
+            ? msg.overlay.volume
+            : (nextMuted ? 0 : 1);
           overlayConfig = {
             paneIndex: msg.overlay.paneIndex ?? 0,
             promoteTargets: Array.isArray(msg.overlay.promoteTargets) ? msg.overlay.promoteTargets : [0, 1, 2],
-            paneCount: msg.overlay.paneCount ?? 4,
-            muted: Boolean(msg.overlay.muted),
-            volume: typeof msg.overlay.volume === "number" ? msg.overlay.volume : 1
+            paneCount: msg.overlay.paneCount ?? 6,
+            muted: nextMuted,
+            volume: nextMuted ? 0 : nextVol
           };
           desiredMuted = overlayConfig.muted;
           desiredVolume = overlayConfig.volume;
-          applyAudio(desiredMuted, desiredVolume);
         }
+        applyAudio(desiredMuted, desiredVolume);
         applyMaximize();
       } else {
-        isLayoutMaximized = false;
+        isInActiveLayout = false;
+        isPaneMaximized = false;
         if (rafId) {
           cancelAnimationFrame(rafId);
           rafId = null;
         }
-        restorePrunedNodes();
+        restorePrunedNodes(false);
       }
-      return Promise.resolve({ ok: true, maximized: isLayoutMaximized });
+      return Promise.resolve({ ok: true, maximized: isPaneMaximized });
     }
     if (msg.type === "SET_MUTE") {
       desiredMuted = Boolean(msg.muted);
       if (!desiredMuted && (desiredVolume === null || desiredVolume === 0)) desiredVolume = 1;
+      if (desiredMuted) desiredVolume = 0;
       applyAudio(desiredMuted, desiredVolume);
       renderHud(findLargestVideo());
       return Promise.resolve({ ok: true });
@@ -375,10 +461,15 @@
 
   if (document.body) {
     new MutationObserver((mutations) => {
-      if (!isLayoutMaximized || isApplying) return;
+      if ((!isPaneMaximized && !isInActiveLayout) || isApplying) return;
       for (const m of mutations) {
         if (m.target?.id === HUD_ID || m.target?.closest?.(`#${HUD_ID}`)) continue;
-        scheduleMaximize();
+        applyAudio(desiredMuted, desiredVolume);
+        if (isPaneMaximized) {
+          scheduleMaximize();
+        } else {
+          renderHud(findLargestVideo());
+        }
         break;
       }
     }).observe(document.body, { childList: true, subtree: true });
