@@ -35,7 +35,7 @@ async function getCachedNormalWindows(forceRefresh = false) {
   if (!forceRefresh && Array.isArray(windowCache.windows) && now - windowCache.fetchedAt < WINDOW_CACHE_TTL_MS) {
     return windowCache.windows.map((w) => ({ ...w }));
   }
-  const wins = await api.windows.getAll({ windowTypes: ["normal"] }).catch(() => []);
+  const wins = await api.windows.getAll({ windowTypes: ["normal", "popup"] }).catch(() => []);
   windowCache = {
     windows: Array.isArray(wins) ? wins : [],
     fetchedAt: now
@@ -59,6 +59,7 @@ async function captureLayoutSnapshot(tabInfo) {
         width: winInfo.width,
         height: winInfo.height,
         state: winInfo.state,
+        type: winInfo.type,
         focused: winInfo.focused,
         tabs: windowTabs.map((tab) => ({
           id: tab.id,
@@ -108,6 +109,7 @@ async function restoreLayoutState() {
         if (seedTabId == null || !await api.tabs.get(seedTabId).catch(() => null)) continue;
         const created = await api.windows.create({
           tabId: seedTabId,
+          type: snapshot.type || "normal",
           left: 0,
           top: 0,
           width: snapshot.width || 800,
@@ -667,6 +669,7 @@ async function moveTabToWindowSlot(tabId, existingWindowId, rect, allWins, known
   if (winId == null || !winObj) {
     const created = await api.windows.create({
       tabId,
+      type: "popup",
       left: 0,
       top: 0,
       width: rect.width,
