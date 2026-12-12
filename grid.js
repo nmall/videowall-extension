@@ -5,6 +5,8 @@ const controllerWindowId = params.get("controllerWindowId")
   ? parseInt(params.get("controllerWindowId"), 10)
   : null;
 
+const FILTER_STORAGE_KEY = "videowall.tabPickerFilter";
+
 let myTabId = null;
 let panes = [
   { id: 0, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 },
@@ -18,14 +20,60 @@ let panes = [
 let promoteTargets = [0, 1, 2];
 let activePickerPaneIndex = null;
 let dragSourceIndex = null;
+let cachedPickerTabs = [];
+let tabFilterQuery = "";
 
 const gridContainer = document.getElementById("grid-container");
 const layoutSelect = document.getElementById("layout-preset");
 const reflowToggle = document.getElementById("reflow-toggle");
 const modal = document.getElementById("tab-picker-modal");
+const tabFilterInput = document.getElementById("tab-filter-input");
+const addAllTabsBtn = document.getElementById("btn-add-all-tabs");
 
 function makeEmptyPane(id) {
   return { id, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 };
+}
+
+function loadSavedFilter() {
+  try {
+    tabFilterQuery = localStorage.getItem(FILTER_STORAGE_KEY) || "";
+  } catch (_) {
+    tabFilterQuery = "";
+  }
+  if (tabFilterInput) {
+    tabFilterInput.value = tabFilterQuery;
+  }
+  return tabFilterQuery;
+}
+
+function saveFilter(query) {
+  tabFilterQuery = query;
+  try {
+    localStorage.setItem(FILTER_STORAGE_KEY, query);
+  } catch (_) {}
+}
+
+function getCandidatePickerTabs(paneIndex = activePickerPaneIndex) {
+  const idx = typeof paneIndex === "number" && paneIndex >= 0 ? paneIndex : 0;
+  const currentPaneTabId = panes[idx]?.tabId ?? null;
+  const selectedTabIds = new Set(
+    panes
+      .map((p, i) => (i === idx ? null : p.tabId))
+      .filter((id) => id != null)
+  );
+
+  const baseTabs = (cachedPickerTabs || []).filter(
+    (t) => t.tabId !== myTabId && (!selectedTabIds.has(t.tabId) || t.tabId === currentPaneTabId)
+  );
+
+  const q = tabFilterQuery.trim().toLowerCase();
+  if (!q) return baseTabs;
+
+  return baseTabs.filter((t) => {
+    const title = (t.title || "").toLowerCase();
+    const url = (t.url || "").toLowerCase();
+    return title.includes(q) || url.includes(q);
+  });
 }
 
 async function init() {
@@ -35,6 +83,8 @@ async function init() {
   if (reflowToggle) {
     reflowToggle.checked = false;
   }
+
+  loadSavedFilter();
 
   api.runtime.sendMessage({ type: "REGISTER_CONTROLLER_TAB" }).catch(() => {});
   api.runtime.onMessage.addListener(handleControllerMessages);
@@ -320,31 +370,115 @@ function renderGrid() {
   });
 }
 
-async function openTabPicker(paneIndex) {
-  activePickerPaneIndex = paneIndex;
-  const tabListEl = document.getElementById("tab-list");
-  tabListEl.innerHTML = "Scanning open tabs for videos...";
-  modal.showModal();
+async function assignTabToPane(paneIndex, tab, { shouldTile = true } = {}) {
+  if (activePickerPaneIndex == null && paneIndex == null) return false;
+  const idx = paneIndex ?? activePickerPaneIndex;
+  if (idx == null || idx < 0) return false;
 
-  const videoTabs = await api.runtime.sendMessage({ type: "GET_VIDEO_TABS" });
+  while (panes.length <= idx) {
+    panes.push(makeEmptyPane(panes.length));
+  }
+
+  const targetPane = panes[idx];
+  const previousTabId = targetPane.tabId;
+  const wasSameTab = previousTabId === tab.tabId;
+
+  targetPane.tabId = tab.tabId;
+  targetPane.windowId = tab.windowId ?? null;
+  targetPane.title = tab.title || `Tab #${tab.tabId}`;
+  targetPane.url = tab.url || "";
+  targetPane.muted = true;
+  targetPane.volume = 0;
+
+  if (previousTabId && !wasSameTab) {
+    await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: previousTabId }).catch(() => {});
+  }
+
+  if (shouldTile) {
+    renderGrid();
+    await syncTileWindows({
+      addedTabIds: wasSameTab ? [] : [tab.tabId]
+    });
+  }
+  return !wasSameTab;
+}
+
+async function handleAddAllFilteredTabs() {
+  const paneIdx = activePickerPaneIndex ?? 0;
+  const currentPaneTabId = panes[paneIdx]?.tabId ?? null;
+  const matches = getCandidatePickerTabs(paneIdx).filter((t) => t.tabId !== currentPaneTabId);
+  if (!matches.length) return;
+
+  if (addAllTabsBtn) addAllTabsBtn.disabled = true;
+
+  let paneCountChanged = false;
+  const addedTabIds = [];
+
+  try {
+    let nextEmptyIdx = panes.findIndex((p, i) => i >= paneIdx && p.tabId == null);
+    if (nextEmptyIdx < 0) {
+      nextEmptyIdx = panes.findIndex((p) => p.tabId == null);
+    }
+
+    for (const tab of matches) {
+      if (nextEmptyIdx < 0) {
+        nextEmptyIdx = panes.length;
+        panes.push(makeEmptyPane(nextEmptyIdx));
+        paneCountChanged = true;
+      }
+
+      const added = await assignTabToPane(nextEmptyIdx, tab, { shouldTile: false });
+      if (added) {
+        addedTabIds.push(tab.tabId);
+      }
+
+      nextEmptyIdx = panes.findIndex((p, i) => i > nextEmptyIdx && p.tabId == null);
+      if (nextEmptyIdx < 0) {
+        nextEmptyIdx = panes.findIndex((p) => p.tabId == null);
+      }
+    }
+
+    if (paneCountChanged) {
+      updatePromoteDropdowns();
+    }
+
+    if (modal.open) {
+      modal.close();
+    }
+
+    renderGrid();
+
+    if (addedTabIds.length > 0) {
+      await syncTileWindows({ addedTabIds });
+    }
+  } finally {
+    if (addAllTabsBtn) addAllTabsBtn.disabled = false;
+  }
+}
+
+function renderTabPickerList(paneIndex) {
+  const tabListEl = document.getElementById("tab-list");
+  if (!tabListEl) return;
 
   tabListEl.innerHTML = "";
   const currentPaneTabId = panes[paneIndex]?.tabId ?? null;
-  const selectedTabIds = new Set(
-    panes
-      .map((p, idx) => (idx === paneIndex ? null : p.tabId))
-      .filter((id) => id != null)
-  );
+  const filtered = getCandidatePickerTabs(paneIndex);
+  const addAllCandidates = filtered.filter((t) => t.tabId !== currentPaneTabId);
 
-  const filtered = (videoTabs || []).filter(
-    (t) => t.tabId !== myTabId && (!selectedTabIds.has(t.tabId) || t.tabId === currentPaneTabId)
-  );
+  if (addAllTabsBtn) {
+    addAllTabsBtn.disabled = addAllCandidates.length === 0;
+    addAllTabsBtn.textContent = addAllCandidates.length > 0
+      ? `Add All (${addAllCandidates.length})`
+      : "Add All";
+  }
 
   if (!filtered.length) {
     const msgEl = document.createElement("p");
     msgEl.style.padding = "10px";
     msgEl.style.color = "#a1a1aa";
-    msgEl.textContent = "No unassigned video tabs available. Open another video tab or unassign one from a pane.";
+    msgEl.textContent = tabFilterQuery.trim()
+      ? "No matching video tabs for the current filter."
+      : "No unassigned video tabs available. Open another video tab or unassign one from a pane.";
     tabListEl.appendChild(msgEl);
     return;
   }
@@ -371,32 +505,30 @@ async function openTabPicker(paneIndex) {
     const infoEl = document.createElement("div");
     infoEl.style.fontSize = "11px";
     infoEl.style.color = "#a1a1aa";
-    infoEl.textContent = `Tab #${tab.tabId} • ${tab.url.slice(0, 65)}`;
+    infoEl.textContent = `Tab #${tab.tabId} • ${(tab.url || "").slice(0, 65)}`;
 
     meta.append(titleEl, infoEl);
     item.appendChild(meta);
 
     item.onclick = async () => {
-      const targetPane = panes[activePickerPaneIndex];
-      const previousTabId = targetPane.tabId;
-      const wasSameTab = previousTabId === tab.tabId;
-      targetPane.tabId = tab.tabId;
-      targetPane.windowId = tab.windowId;
-      targetPane.title = tab.title;
-      targetPane.url = tab.url;
-      targetPane.muted = true;
-      targetPane.volume = 0;
       modal.close();
-      renderGrid();
-      if (previousTabId && !wasSameTab) {
-        await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: previousTabId }).catch(() => {});
-      }
-      await syncTileWindows({
-        addedTabIds: wasSameTab ? [] : [tab.tabId]
-      });
+      await assignTabToPane(activePickerPaneIndex, tab, { shouldTile: true });
     };
     tabListEl.appendChild(item);
   });
+}
+
+async function openTabPicker(paneIndex) {
+  activePickerPaneIndex = paneIndex;
+  loadSavedFilter();
+  const tabListEl = document.getElementById("tab-list");
+  if (addAllTabsBtn) addAllTabsBtn.disabled = true;
+  tabListEl.innerHTML = "Scanning open tabs for videos...";
+  modal.showModal();
+
+  const videoTabs = await api.runtime.sendMessage({ type: "GET_VIDEO_TABS" });
+  cachedPickerTabs = Array.isArray(videoTabs) ? videoTabs : [];
+  renderTabPickerList(paneIndex);
 }
 
 function setMuteAll(muted) {
@@ -418,6 +550,19 @@ function setMuteAll(muted) {
 }
 
 function bindGlobalEvents() {
+  if (tabFilterInput) {
+    tabFilterInput.addEventListener("input", (e) => {
+      saveFilter(e.target.value);
+      if (activePickerPaneIndex != null) {
+        renderTabPickerList(activePickerPaneIndex);
+      }
+    });
+  }
+
+  if (addAllTabsBtn) {
+    addAllTabsBtn.addEventListener("click", handleAddAllFilteredTabs);
+  }
+
   layoutSelect.onchange = async (e) => {
     const val = e.target.value;
     gridContainer.className = `layout-${val}`;

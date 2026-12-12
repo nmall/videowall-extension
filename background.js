@@ -255,6 +255,20 @@ async function getCachedVideoTabs(forceRefresh = false) {
   return results.map((t) => ({ ...t }));
 }
 
+function clampRectToWorkarea(rect, workarea) {
+  const minLeft = workarea.left ?? 0;
+  const maxRight = minLeft + (workarea.width ?? 1280);
+  const minTop = workarea.top ?? 0;
+  const maxBottom = minTop + (workarea.height ?? 800);
+
+  const left = Math.max(minLeft, Math.min(rect.left, maxRight - 160));
+  const top = Math.max(minTop, rect.top);
+  const width = Math.max(160, Math.min(rect.width, maxRight - left));
+  const height = Math.max(120, Math.min(rect.height, maxBottom - top));
+
+  return { left, top, width, height };
+}
+
 function computeSlotRects(count, layout, area) {
   const leftBase = area.left ?? 0;
   const topBase = area.top ?? 0;
@@ -263,8 +277,10 @@ function computeSlotRects(count, layout, area) {
 
   if (count <= 0) return [];
   if (count === 1) {
-    return [{ left: leftBase, top: topBase, width: w, height: h }];
+    return [clampRectToWorkarea({ left: leftBase, top: topBase, width: w, height: h }, area)];
   }
+
+  let rawRects = [];
 
   if (layout === "hero-stack") {
     const heroW = Math.min(w - 200, Math.max(Math.floor(w * 0.56), Math.floor(h * (16 / 9) * 0.65)));
@@ -272,14 +288,13 @@ function computeSlotRects(count, layout, area) {
     const secW = Math.floor(remW * 0.56);
     const tertW = Math.max(120, remW - secW);
 
-    const rects = [];
-    rects.push({ left: leftBase, top: topBase, width: heroW, height: h });
+    rawRects.push({ left: leftBase, top: topBase, width: heroW, height: h });
 
     if (count >= 2) {
       const secCount = Math.min(2, count - 1);
       const secH = Math.floor(h / secCount);
       for (let i = 0; i < secCount; i++) {
-        rects.push({
+        rawRects.push({
           left: leftBase + heroW,
           top: topBase + i * secH,
           width: secW,
@@ -292,7 +307,7 @@ function computeSlotRects(count, layout, area) {
       const tertCount = Math.min(3, count - 3);
       const tertH = Math.floor(h / tertCount);
       for (let i = 0; i < tertCount; i++) {
-        rects.push({
+        rawRects.push({
           left: leftBase + heroW + secW,
           top: topBase + i * tertH,
           width: tertW,
@@ -300,13 +315,13 @@ function computeSlotRects(count, layout, area) {
         });
       }
     } else if (count === 3) {
-      rects[1] = {
+      rawRects[1] = {
         left: leftBase + heroW,
         top: topBase,
         width: secW + tertW,
         height: Math.floor(h / 2)
       };
-      rects.push({
+      rawRects.push({
         left: leftBase + heroW,
         top: topBase + Math.floor(h / 2),
         width: secW + tertW,
@@ -318,7 +333,7 @@ function computeSlotRects(count, layout, area) {
       const extraCount = count - 6;
       const extraH = Math.floor(h / extraCount);
       for (let i = 0; i < extraCount; i++) {
-        rects.push({
+        rawRects.push({
           left: leftBase + heroW + secW,
           top: topBase + i * extraH,
           width: tertW,
@@ -327,76 +342,76 @@ function computeSlotRects(count, layout, area) {
       }
     }
 
-    return rects.slice(0, count);
-  }
-
-  if (layout === "1x2") {
+    rawRects = rawRects.slice(0, count);
+  } else if (layout === "1x2") {
     const cw = Math.floor(w / 2);
-    return [
+    rawRects = [
       { left: leftBase, top: topBase, width: cw, height: h },
       { left: leftBase + cw, top: topBase, width: w - cw, height: h }
     ];
-  }
-
-  if (layout === "2x1") {
+  } else if (layout === "2x1") {
     const ch = Math.floor(h / 2);
-    return [
+    rawRects = [
       { left: leftBase, top: topBase, width: w, height: ch },
       { left: leftBase, top: topBase + ch, width: w, height: h - ch }
     ];
-  }
-
-  if (layout === "hero-left" && count >= 2) {
+  } else if (layout === "hero-left" && count >= 2) {
     const mainW = Math.floor(w * 0.65);
     const sideW = w - mainW;
     const sideCount = count - 1;
     const sideH = Math.floor(h / sideCount);
-    const rects = [{ left: leftBase, top: topBase, width: mainW, height: h }];
+    rawRects = [{ left: leftBase, top: topBase, width: mainW, height: h }];
     for (let i = 0; i < sideCount; i++) {
-      rects.push({
+      rawRects.push({
         left: leftBase + mainW,
         top: topBase + i * sideH,
         width: sideW,
         height: i === sideCount - 1 ? h - i * sideH : sideH
       });
     }
-    return rects;
-  }
-
-  if (layout === "hero-top" && count >= 2) {
+  } else if (layout === "hero-top" && count >= 2) {
     const mainH = Math.floor(h * 0.65);
     const botH = h - mainH;
     const botCount = count - 1;
     const botW = Math.floor(w / botCount);
-    const rects = [{ left: leftBase, top: topBase, width: w, height: mainH }];
+    rawRects = [{ left: leftBase, top: topBase, width: w, height: mainH }];
     for (let i = 0; i < botCount; i++) {
-      rects.push({
+      rawRects.push({
         left: leftBase + i * botW,
         top: topBase + mainH,
         width: i === botCount - 1 ? w - i * botW : botW,
         height: botH
       });
     }
-    return rects;
+  } else {
+    const cols = layout === "3x3" ? 3 : Math.ceil(Math.sqrt(count));
+    const rows = layout === "3x3" ? 3 : Math.ceil(count / cols);
+    const cw = Math.floor(w / cols);
+    const ch = Math.floor(h / rows);
+
+    for (let i = 0; i < count; i++) {
+      const c = i % cols;
+      const r = Math.floor(i / cols);
+      rawRects.push({
+        left: leftBase + c * cw,
+        top: topBase + r * ch,
+        width: c === cols - 1 ? w - c * cw : cw,
+        height: r === rows - 1 ? h - r * ch : ch
+      });
+    }
   }
 
-  const cols = layout === "3x3" ? 3 : Math.ceil(Math.sqrt(count));
-  const rows = layout === "3x3" ? 3 : Math.ceil(count / cols);
-  const cw = Math.floor(w / cols);
-  const ch = Math.floor(h / rows);
-  const rects = [];
+  return rawRects.map((r) => clampRectToWorkarea(r, area));
+}
 
-  for (let i = 0; i < count; i++) {
-    const c = i % cols;
-    const r = Math.floor(i / cols);
-    rects.push({
-      left: leftBase + c * cw,
-      top: topBase + r * ch,
-      width: c === cols - 1 ? w - c * cw : cw,
-      height: r === rows - 1 ? h - r * ch : ch
-    });
-  }
-  return rects;
+function isRectClose(win, rect, tolerance = 4) {
+  if (!win) return false;
+  return (
+    Math.abs((win.left ?? 0) - rect.left) <= tolerance &&
+    Math.abs((win.top ?? 0) - rect.top) <= tolerance &&
+    Math.abs((win.width ?? 0) - rect.width) <= tolerance &&
+    Math.abs((win.height ?? 0) - rect.height) <= tolerance
+  );
 }
 
 async function bringTabAndWindowToFront(tabId, winId) {
@@ -408,7 +423,7 @@ async function bringTabAndWindowToFront(tabId, winId) {
   } catch (_) {}
 }
 
-async function moveTabToWindowSlot(tabId, existingWindowId, rect, allWins, shouldBringToFront) {
+async function moveTabToWindowSlot(tabId, existingWindowId, rect, allWins) {
   let tabInfo = null;
   try {
     tabInfo = await api.tabs.get(tabId);
@@ -417,46 +432,43 @@ async function moveTabToWindowSlot(tabId, existingWindowId, rect, allWins, shoul
   }
 
   let winId = existingWindowId ?? tabInfo.windowId;
-  const winExists = allWins.some((w) => w.id === winId);
+  const winObj = allWins.find((w) => w.id === winId) || null;
 
-  if (!winExists) {
+  if (!winObj) {
     const created = await api.windows.create({
       tabId,
       left: rect.left,
       top: rect.top,
       width: rect.width,
-      height: rect.height,
-      focused: Boolean(shouldBringToFront)
+      height: rect.height
     });
     winId = created?.id ?? null;
     invalidateCaches();
     if (winId != null) {
       allWins.push({
         id: winId,
-        left: rect.left,
-        top: rect.top,
-        width: rect.width,
-        height: rect.height
+        left: created?.left ?? rect.left,
+        top: created?.top ?? rect.top,
+        width: created?.width ?? rect.width,
+        height: created?.height ?? rect.height
       });
     }
   } else {
     if (tabInfo.windowId !== winId) {
       await api.tabs.move(tabId, { windowId: winId, index: -1 }).catch(() => {});
     }
-    const updateProps = {
-      left: rect.left,
-      top: rect.top,
-      width: rect.width,
-      height: rect.height
-    };
-    if (shouldBringToFront) {
-      updateProps.focused = true;
+    if (!isRectClose(winObj, rect)) {
+      const updatedWin = await api.windows.update(winId, {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height
+      }).catch(() => null);
+      winObj.left = updatedWin?.left ?? rect.left;
+      winObj.top = updatedWin?.top ?? rect.top;
+      winObj.width = updatedWin?.width ?? rect.width;
+      winObj.height = updatedWin?.height ?? rect.height;
     }
-    await api.windows.update(winId, updateProps).catch(() => {});
-  }
-
-  if (shouldBringToFront) {
-    await bringTabAndWindowToFront(tabId, winId);
   }
 
   return winId;
@@ -464,15 +476,11 @@ async function moveTabToWindowSlot(tabId, existingWindowId, rect, allWins, shoul
 
 function runTilePanesSerialized(msg) {
   tilingPromise = tilingPromise.then(async () => {
-    const refWin = msg.controllerWindowId != null
-      ? await api.windows.get(msg.controllerWindowId).catch(() => null)
-      : await api.windows.getCurrent().catch(() => null);
-
     const area = {
-      left: 0,
-      top: 0,
-      width: screen?.availWidth || refWin?.width || 1280,
-      height: screen?.availHeight || refWin?.height || 800
+      left: typeof screen?.availLeft === "number" ? screen.availLeft : 0,
+      top: typeof screen?.availTop === "number" ? screen.availTop : 0,
+      width: screen?.availWidth || 1280,
+      height: screen?.availHeight || 800
     };
 
     const layout = msg.layout || "hero-stack";
@@ -496,8 +504,7 @@ function runTilePanesSerialized(msg) {
         ? flowedRects[i]
         : (fullRects[slotIdx] || fullRects[fullRects.length - 1]);
 
-      const isAdded = addedSet.has(slot.tabId);
-      const winId = await moveTabToWindowSlot(slot.tabId, slot.windowId, rect, allWins, isAdded);
+      const winId = await moveTabToWindowSlot(slot.tabId, slot.windowId, rect, allWins);
       const overlay = slot.overlay || { muted: true, volume: 0 };
       await setTabMaximizedState(slot.tabId, true, overlay);
       updated.push({
@@ -507,11 +514,10 @@ function runTilePanesSerialized(msg) {
       });
     }
 
-    if (msg.focusTabId) {
-      try {
-        const t = await api.tabs.get(msg.focusTabId);
-        await bringTabAndWindowToFront(msg.focusTabId, t?.windowId ?? null);
-      } catch (_) {}
+    const focusTargetTabId = msg.focusTabId || (addedSet.size === 1 ? Array.from(addedSet)[0] : null);
+    if (focusTargetTabId) {
+      const targetEntry = updated.find((u) => u.tabId === focusTargetTabId);
+      await bringTabAndWindowToFront(focusTargetTabId, targetEntry?.windowId ?? null);
     }
 
     return { slots: updated };
