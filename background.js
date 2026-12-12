@@ -532,7 +532,7 @@ function runTilePanesSerialized(msg) {
           left: targetBounds.left ?? 0,
           top: targetBounds.top ?? 0,
           width: targetBounds.availWidth || targetBounds.width,
-          height: targetBounds.availHeight || targetBounds.height
+          height: targetBounds.height
         }
       : {
           left: typeof screen?.availLeft === "number" ? screen.availLeft : 0,
