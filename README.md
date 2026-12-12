@@ -11,9 +11,10 @@ A Firefox Manifest V3 WebExtension for arranging video tabs in separate browser 
 - Remove a pane from the layout automatically when its browser window is closed.
 - Control video playback, seeking, mute, and volume from each pane's overlay.
 - Maximize a video within its window, then restore page styles and audio when it leaves the layout.
-- Remember the pre-layout tab order, active tabs, and window bounds for **Unload All** restoration.
+- **Unload Tabs** asks Firefox to discard layout tabs from memory while keeping their tabs and windows.
+- **Unregister All** returns tabs to their original windows and restores captured tab/window state.
 
-## Install for Development 
+## Install for Development
 
 1. Open `about:debugging#/runtime/this-firefox` in Firefox.
 2. Select **This Firefox** and **Load Temporary Add-on...**.
@@ -28,13 +29,15 @@ Temporary add-ons are removed when Firefox restarts. This project has no build s
 2. Select **Open / Focus Layout Tab** to open the controller.
 3. Select a layout and use **Tile Windows** to position the video windows.
 4. Use the pane controls to assign or reload a tab, promote/swap panes, or remove a tab from the layout while keeping its window open.
-5. Use **+ Pane** and **- Pane** to change the number of slots. **Unload All** returns tabs to their original windows and positions, restores tab order and active tabs, and restores window bounds/state when available.
+5. Use **+ Pane** and **- Pane** to change the number of slots. **Unregister All** returns tabs to their original windows and positions, restores tab order and active tabs, and restores window bounds/state when available.
+
+**Unload Tabs** uses Firefox's tab-discard API. Firefox does not discard active tabs, so the button reports how many tabs were unloaded and how many active tabs remained loaded.
 
 When P1 is first assigned, it reuses that tab's source window so ordinary tabs that shared the window remain with P1.
 
 The **Reflow** checkbox is off by default. With it off, pane indices keep their positions; trailing unused preset slots are omitted from the calculated layout. Enable Reflow to arrange only occupied panes into the available layout, including partial rows.
 
-The **Promote Targets** selectors control which pane destinations appear on the video-window overlays. Overlay controls are shown when the pointer is over the video window: play/pause, seek, mute/volume, maximize/restore, tile, and promote/swap.
+The **Promote Targets** selectors control which pane destinations appear on the video-window overlays. Overlay controls are shown when the pointer is over the video window: play/pause, seek, mute/volume, maximize/restore, tile, unload tabs, and promote/swap.
 
 ## Permissions
 

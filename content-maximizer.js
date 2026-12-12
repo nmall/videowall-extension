@@ -391,7 +391,23 @@
       }).catch(() => {});
     });
 
-    left.append(maxToggleBtn, tileBtn);
+    const unloadBtn = document.createElement("button");
+    unloadBtn.type = "button";
+    unloadBtn.className = "vw-btn";
+    unloadBtn.textContent = "⏏ Unload";
+    unloadBtn.title = "Unload layout tabs from memory";
+    unloadBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (!window.confirm("Unload layout tabs from memory? Active tabs may remain loaded.")) return;
+      const result = await api.runtime.sendMessage({ type: "DISCARD_LAYOUT_TABS" }).catch(() => null);
+      if (!result?.ok) {
+        window.alert(result?.error || "Could not unload layout tabs.");
+        return;
+      }
+      window.alert(`Unloaded ${result.discarded} tab(s). ${result.active} active tab(s) could not be unloaded.`);
+    });
+
+    left.append(maxToggleBtn, tileBtn, unloadBtn);
 
     const right = document.createElement("div");
     right.className = "vw-row";

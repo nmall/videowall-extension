@@ -215,6 +215,50 @@ async function restoreLayoutState() {
   return tilingPromise;
 }
 
+async function unregisterLayout() {
+  const result = await restoreLayoutState();
+  if (!result?.ok) return result;
+
+  const message = { type: "LAYOUT_UNLOADED" };
+  const controller = await findControllerTab();
+  if (controller?.id != null) {
+    await api.tabs.sendMessage(controller.id, message).catch(() => {
+      pendingLayoutCommands.push(message);
+    });
+  } else {
+    pendingLayoutCommands.push(message);
+  }
+  return result;
+}
+
+async function discardLayoutTabs(requestedTabIds = null) {
+  if (typeof api.tabs.discard !== "function") {
+    return { ok: false, discarded: 0, active: 0, error: "Tab discard is not supported." };
+  }
+
+  let tabIds = Array.isArray(requestedTabIds)
+    ? requestedTabIds.filter((tabId) => tabId != null)
+    : Array.from(activeLayoutTabIds);
+  if (tabIds.length === 0) {
+    const controller = await findControllerTab();
+    const state = controller?.id != null
+      ? await api.tabs.sendMessage(controller.id, { type: "GET_LAYOUT_STATE" }).catch(() => null)
+      : null;
+    tabIds = Array.isArray(state?.activeTabIds) ? state.activeTabIds : [];
+  }
+
+  const tabs = await Promise.all(tabIds.map((tabId) => api.tabs.get(tabId).catch(() => null)));
+  const existingTabs = tabs.filter(Boolean);
+  await Promise.allSettled(existingTabs.map((tab) => api.tabs.discard(tab.id)));
+  const afterDiscard = await Promise.all(existingTabs.map((tab) => api.tabs.get(tab.id).catch(() => null)));
+  return {
+    ok: true,
+    discarded: afterDiscard.filter((tab) => tab?.discarded).length,
+    active: afterDiscard.filter((tab) => tab && !tab.discarded && tab.active).length,
+    missing: tabIds.length - existingTabs.length
+  };
+}
+
 async function openOrFocusControllerTab(callerWindowId = null) {
   const baseUrl = api.runtime.getURL("grid.html");
   const existing = await findControllerTab(baseUrl);
@@ -975,6 +1019,14 @@ api.runtime.onMessage.addListener((msg, sender) => {
 
   if (msg.type === "RESTORE_LAYOUT") {
     return restoreLayoutState();
+  }
+
+  if (msg.type === "UNREGISTER_LAYOUT") {
+    return unregisterLayout();
+  }
+
+  if (msg.type === "DISCARD_LAYOUT_TABS") {
+    return discardLayoutTabs(msg.tabIds);
   }
 
   if (msg.type === "FOCUS_TAB_WINDOW" && msg.tabId) {
