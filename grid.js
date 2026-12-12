@@ -98,11 +98,13 @@ async function init() {
 
 async function applyAddTabCommand(msg) {
   const tab = msg?.tab;
-  if (!tab?.tabId || tab.tabId === myTabId) return;
+  if (tab?.tabId == null || tab.tabId === myTabId) return;
 
-  let idx = typeof msg.targetPaneIndex === "number" && msg.targetPaneIndex >= 0
+  const existingIdx = panes.findIndex((p) => p.tabId === tab.tabId && p.tabId != null);
+  const hasRequestedPane = typeof msg.targetPaneIndex === "number" && msg.targetPaneIndex >= 0;
+  let idx = hasRequestedPane
     ? msg.targetPaneIndex
-    : panes.findIndex((p) => p.tabId == null);
+    : (existingIdx >= 0 ? existingIdx : panes.findIndex((p) => p.tabId == null));
 
   if (idx < 0) {
     idx = panes.length;
@@ -110,7 +112,6 @@ async function applyAddTabCommand(msg) {
     updatePromoteDropdowns();
   }
 
-  const existingIdx = panes.findIndex((p) => p.tabId === tab.tabId && p.tabId != null);
   if (existingIdx >= 0 && existingIdx !== idx) {
     panes[existingIdx] = makeEmptyPane(existingIdx);
   }
