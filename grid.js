@@ -43,6 +43,58 @@ async function init() {
   renderGrid();
   bindGlobalEvents();
   await notifyActiveLayoutTabs();
+  await flushPendingCommands();
+}
+
+async function applyAddTabCommand(msg) {
+  const tab = msg?.tab;
+  if (!tab?.tabId || tab.tabId === myTabId) return;
+
+  let idx = typeof msg.targetPaneIndex === "number" && msg.targetPaneIndex >= 0
+    ? msg.targetPaneIndex
+    : panes.findIndex((p) => p.tabId == null);
+
+  if (idx < 0) {
+    idx = panes.length;
+    panes.push(makeEmptyPane(idx));
+    updatePromoteDropdowns();
+  }
+
+  const existingIdx = panes.findIndex((p) => p.tabId === tab.tabId && p.tabId != null);
+  if (existingIdx >= 0 && existingIdx !== idx) {
+    panes[existingIdx] = makeEmptyPane(existingIdx);
+  }
+
+  const previousTabId = panes[idx].tabId;
+  const wasSameTab = previousTabId === tab.tabId;
+
+  panes[idx] = {
+    id: idx,
+    tabId: tab.tabId,
+    windowId: tab.windowId ?? null,
+    title: tab.title || `Tab #${tab.tabId}`,
+    url: tab.url || "",
+    muted: true,
+    volume: 0
+  };
+
+  renderGrid();
+  if (previousTabId && !wasSameTab) {
+    await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: previousTabId }).catch(() => {});
+  }
+  await syncTileWindows({
+    addedTabIds: wasSameTab ? [] : [tab.tabId]
+  });
+}
+
+async function flushPendingCommands() {
+  const res = await api.runtime.sendMessage({ type: "GET_PENDING_COMMANDS" }).catch(() => null);
+  const commands = Array.isArray(res?.commands) ? res.commands : [];
+  for (const cmd of commands) {
+    if (cmd.type === "ADD_TAB_TO_LAYOUT") {
+      await applyAddTabCommand(cmd);
+    }
+  }
 }
 
 function handleControllerMessages(msg) {
@@ -67,8 +119,15 @@ function handleControllerMessages(msg) {
     }
   } else if (msg.type === "TILE_WINDOWS_FROM_WINDOW") {
     syncTileWindows({ forceRefreshWindows: true });
-  } else if (msg.type === "CONTROLLER_TAB_READY") {
-    notifyActiveLayoutTabs();
+  } else if (msg.type === "ADD_TAB_TO_LAYOUT") {
+    applyAddTabCommand(msg);
+  } else if (msg.type === "FLUSH_PENDING_COMMANDS" || msg.type === "CONTROLLER_TAB_READY") {
+    flushPendingCommands();
+  } else if (msg.type === "GET_LAYOUT_STATE") {
+    return Promise.resolve({
+      paneCount: panes.length,
+      occupiedPanes: panes.map((p, idx) => (p.tabId != null ? idx : null)).filter((x) => x != null)
+    });
   }
 }
 

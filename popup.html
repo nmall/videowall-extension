@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>VideoWall</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 10px;
+      width: 240px;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #18181b;
+      color: #f4f4f5;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .tab-preview {
+      font-size: 12px;
+      color: #a1a1aa;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .row {
+      display: flex;
+      gap: 6px;
+    }
+
+    select, button {
+      background: #27272a;
+      color: #f4f4f5;
+      border: 1px solid #3f3f46;
+      border-radius: 5px;
+      padding: 6px 8px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    select {
+      flex: 0 0 auto;
+    }
+
+    button {
+      flex: 1;
+      font-weight: 600;
+    }
+
+    button.primary {
+      background: #2563eb;
+      border-color: #3b82f6;
+    }
+
+    button:hover {
+      background: #3f3f46;
+    }
+
+    button.primary:hover {
+      background: #1d4ed8;
+    }
+
+    #status {
+      font-size: 11px;
+      color: #93c5fd;
+      min-height: 14px;
+    }
+  </style>
+</head>
+<body>
+  <div id="tab-title" class="tab-preview">Loading active tab...</div>
+
+  <div class="row">
+    <select id="pane-select" aria-label="Target Pane"></select>
+    <button id="btn-add-tab" class="primary" type="button">+ Add to Layout</button>
+  </div>
+
+  <button id="btn-open-grid" type="button">🪟 Open / Focus Layout Tab</button>
+  <div id="status"></div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

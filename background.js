@@ -3,6 +3,7 @@ const api = globalThis.browser ?? globalThis.chrome;
 let activeLayoutTabIds = new Set();
 let activePaneOverlays = new Map();
 let controllerTabId = null;
+let pendingLayoutCommands = [];
 let tilingPromise = Promise.resolve();
 
 const WINDOW_CACHE_TTL_MS = 5000;
@@ -36,7 +37,7 @@ async function getCachedNormalWindows(forceRefresh = false) {
   return windowCache.windows.map((w) => ({ ...w }));
 }
 
-async function openOrFocusControllerTab(callerTab) {
+async function openOrFocusControllerTab(callerWindowId = null) {
   const baseUrl = api.runtime.getURL("grid.html");
 
   if (controllerTabId != null) {
@@ -47,6 +48,7 @@ async function openOrFocusControllerTab(callerTab) {
         if (existing.windowId != null) {
           await api.windows.update(existing.windowId, { focused: true }).catch(() => {});
         }
+        api.tabs.sendMessage(existing.id, { type: "FLUSH_PENDING_COMMANDS" }).catch(() => {});
         return existing;
       }
     } catch (_) {
@@ -54,13 +56,13 @@ async function openOrFocusControllerTab(callerTab) {
     }
   }
 
-  const url = callerTab?.windowId != null
-    ? `${baseUrl}?controllerWindowId=${callerTab.windowId}`
+  const url = callerWindowId != null
+    ? `${baseUrl}?controllerWindowId=${callerWindowId}`
     : baseUrl;
 
   const createProps = { url };
-  if (callerTab?.windowId != null) {
-    createProps.windowId = callerTab.windowId;
+  if (callerWindowId != null) {
+    createProps.windowId = callerWindowId;
   }
 
   const created = await api.tabs.create(createProps);
@@ -70,14 +72,23 @@ async function openOrFocusControllerTab(callerTab) {
   return created;
 }
 
-if (api.action?.onClicked) {
-  api.action.onClicked.addListener(async (tab) => {
+async function dispatchToController(msg) {
+  if (controllerTabId != null) {
     try {
-      await openOrFocusControllerTab(tab);
-    } catch (err) {
-      console.error("[VideoWall] Failed to open controller tab:", err);
-    }
-  });
+      await api.tabs.sendMessage(controllerTabId, msg);
+      return true;
+    } catch (_) {}
+  }
+
+  pendingLayoutCommands.push(msg);
+  await openOrFocusControllerTab(msg.callerWindowId ?? null);
+
+  if (controllerTabId != null) {
+    setTimeout(() => {
+      api.tabs.sendMessage(controllerTabId, { type: "FLUSH_PENDING_COMMANDS" }).catch(() => {});
+    }, 250);
+  }
+  return true;
 }
 
 async function ensureContentScript(tabId, skipIfPingOk = true) {
@@ -148,6 +159,7 @@ if (api.tabs?.onUpdated) {
   api.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
     if (tabId === controllerTabId && changeInfo.status === "complete") {
       api.tabs.sendMessage(controllerTabId, { type: "CONTROLLER_TAB_READY" }).catch(() => {});
+      api.tabs.sendMessage(controllerTabId, { type: "FLUSH_PENDING_COMMANDS" }).catch(() => {});
       return;
     }
 
@@ -512,6 +524,36 @@ api.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === "REGISTER_CONTROLLER_TAB" && sender?.tab?.id != null) {
     controllerTabId = sender.tab.id;
     return false;
+  }
+
+  if (msg.type === "OPEN_CONTROLLER_TAB") {
+    return (async () => {
+      await openOrFocusControllerTab(msg.callerWindowId ?? null);
+      return { ok: true };
+    })();
+  }
+
+  if (msg.type === "ADD_TAB_TO_LAYOUT") {
+    return (async () => {
+      await dispatchToController(msg);
+      return { ok: true };
+    })();
+  }
+
+  if (msg.type === "GET_PENDING_COMMANDS") {
+    const cmds = pendingLayoutCommands.slice();
+    pendingLayoutCommands = [];
+    return Promise.resolve({ commands: cmds });
+  }
+
+  if (msg.type === "GET_LAYOUT_STATE") {
+    if (controllerTabId != null) {
+      return api.tabs.sendMessage(controllerTabId, { type: "GET_LAYOUT_STATE" }).catch(() => ({
+        paneCount: 6,
+        occupiedPanes: []
+      }));
+    }
+    return Promise.resolve({ paneCount: 6, occupiedPanes: [] });
   }
 
   if (
