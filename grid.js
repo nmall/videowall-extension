@@ -134,7 +134,8 @@ async function applyAddTabCommand(msg) {
     await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: previousTabId }).catch(() => {});
   }
   await syncTileWindows({
-    addedTabIds: wasSameTab ? [] : [tab.tabId]
+    addedTabIds: wasSameTab ? [] : [tab.tabId],
+    raisePaneWindows: true
   });
 }
 
@@ -209,7 +210,7 @@ async function notifyActiveLayoutTabs() {
   }).catch(() => {});
 }
 
-async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefreshWindows = false } = {}) {
+async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefreshWindows = false, raisePaneWindows = false } = {}) {
   const slots = panes.map((p, paneIndex) => ({
     paneIndex,
     tabId: p.tabId,
@@ -233,7 +234,8 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
     slots,
     focusTabId,
     addedTabIds,
-    forceRefreshWindows
+    forceRefreshWindows,
+    raisePaneWindows
   }).catch(() => null);
 
   if (res?.geometry) {
@@ -347,7 +349,7 @@ function renderGrid() {
         await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: removedTabId }).catch(() => {});
       }
       await notifyActiveLayoutTabs();
-      await syncTileWindows();
+      await syncTileWindows({ raisePaneWindows: true });
     };
 
     actions.append(pickBtn, reloadBtn, removeFromLayoutBtn);
@@ -419,7 +421,8 @@ async function assignTabToPane(paneIndex, tab, { shouldTile = true } = {}) {
   if (shouldTile) {
     renderGrid();
     await syncTileWindows({
-      addedTabIds: wasSameTab ? [] : [tab.tabId]
+      addedTabIds: wasSameTab ? [] : [tab.tabId],
+      raisePaneWindows: true
     });
   }
   return !wasSameTab;
@@ -471,7 +474,7 @@ async function handleAddAllFilteredTabs() {
     renderGrid();
 
     if (addedTabIds.length > 0) {
-      await syncTileWindows({ addedTabIds });
+      await syncTileWindows({ addedTabIds, raisePaneWindows: true });
     }
   } finally {
     if (addAllTabsBtn) addAllTabsBtn.disabled = false;
@@ -600,12 +603,12 @@ function bindGlobalEvents() {
     }
     updatePromoteDropdowns();
     renderGrid();
-    await syncTileWindows();
+    await syncTileWindows({ raisePaneWindows: true });
   };
 
   if (reflowToggle) {
     reflowToggle.onchange = async () => {
-      await syncTileWindows();
+      await syncTileWindows({ raisePaneWindows: true });
     };
   }
 

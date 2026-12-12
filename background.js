@@ -124,33 +124,35 @@ async function setTabMaximizedState(tabId, enabled, overlay = null) {
     activePaneOverlays.delete(tabId);
   }
 
-  const ok = await ensureContentScript(tabId, true);
-  if (!ok) return;
-
   const effectiveOverlay = enabled
     ? (overlay || activePaneOverlays.get(tabId) || { muted: true, volume: 0 })
     : null;
-
-  await api.tabs.sendMessage(tabId, {
+  const message = {
     type: "SET_MAXIMIZED",
     enabled: Boolean(enabled),
     overlay: effectiveOverlay
-  }).catch(() => {});
+  };
+
+  try {
+    await api.tabs.sendMessage(tabId, message);
+    return;
+  } catch (_) {
+    if (!enabled) return;
+  }
+
+  if (!await ensureContentScript(tabId, false)) return;
+  await api.tabs.sendMessage(tabId, message).catch(() => {});
 }
 
 async function syncMaximizedTabs(nextActiveTabIds) {
   const nextSet = new Set(nextActiveTabIds.filter((id) => id != null));
+  const removedTabIds = Array.from(activeLayoutTabIds).filter((tabId) => !nextSet.has(tabId));
 
-  for (const prevId of Array.from(activeLayoutTabIds)) {
-    if (!nextSet.has(prevId)) {
-      await setTabMaximizedState(prevId, false);
-    }
-  }
-
-  for (const tabId of nextSet) {
+  await Promise.all(removedTabIds.map((tabId) => setTabMaximizedState(tabId, false)));
+  await Promise.all(Array.from(nextSet, (tabId) => {
     const existingOverlay = activePaneOverlays.get(tabId) || { muted: true, volume: 0 };
-    await setTabMaximizedState(tabId, true, existingOverlay);
-  }
+    return setTabMaximizedState(tabId, true, existingOverlay);
+  }));
 
   activeLayoutTabIds = nextSet;
 }
@@ -425,12 +427,14 @@ async function bringTabAndWindowToFront(tabId, winId) {
   } catch (_) {}
 }
 
-async function moveTabToWindowSlot(tabId, existingWindowId, rect, allWins) {
-  let tabInfo = null;
-  try {
-    tabInfo = await api.tabs.get(tabId);
-  } catch (_) {
-    return null;
+async function moveTabToWindowSlot(tabId, existingWindowId, rect, allWins, knownTabInfo = null) {
+  let tabInfo = knownTabInfo;
+  if (!tabInfo) {
+    try {
+      tabInfo = await api.tabs.get(tabId);
+    } catch (_) {
+      return null;
+    }
   }
 
   let winId = existingWindowId;
@@ -493,7 +497,9 @@ async function moveTabToWindowSlot(tabId, existingWindowId, rect, allWins) {
 }
 
 function runTilePanesSerialized(msg) {
-  tilingPromise = tilingPromise.then(async () => {
+  tilingPromise = tilingPromise.catch((error) => {
+    console.error("[VideoWall] recovering tile queue after failed pass", error);
+  }).then(async () => {
     const layout = msg.layout || "hero-stack";
     const reflow = Boolean(msg.reflow);
     const totalPanes = Math.max(msg.totalPanes || msg.slots.length, 1);
@@ -554,25 +560,29 @@ function runTilePanesSerialized(msg) {
     const geometry = [];
     const addedSet = new Set(Array.isArray(msg.addedTabIds) ? msg.addedTabIds : []);
     const sourceWindowIds = new Set();
-
-    await syncMaximizedTabs(activeSlots.map((s) => s.tabId));
+    const tabInfos = await Promise.all(activeSlots.map((slot) => api.tabs.get(slot.tabId).catch(() => null)));
 
     for (const slot of activeSlots) {
-      const tabInfo = await api.tabs.get(slot.tabId).catch(() => null);
-      const targetWindowId = slot.windowId ?? tabInfo?.windowId;
-      if (tabInfo && tabInfo.windowId !== targetWindowId) {
+      activePaneOverlays.set(slot.tabId, slot.overlay || { muted: true, volume: 0 });
+    }
+    await syncMaximizedTabs(activeSlots.map((s) => s.tabId));
+
+    for (let i = 0; i < activeSlots.length; i++) {
+      const tabInfo = tabInfos[i];
+      const targetWindowId = activeSlots[i].windowId;
+      if (tabInfo && (targetWindowId == null || tabInfo.windowId !== targetWindowId)) {
         sourceWindowIds.add(tabInfo.windowId);
       }
     }
 
     const temporaryTabIds = [];
     try {
-      for (const windowId of sourceWindowIds) {
-        const temporaryTab = await api.tabs.create({
-          windowId,
-          url: "about:blank",
-          active: false
-        });
+      const temporaryTabs = await Promise.all(Array.from(sourceWindowIds, (windowId) => api.tabs.create({
+        windowId,
+        url: "about:blank",
+        active: false
+      }).catch(() => null)));
+      for (const temporaryTab of temporaryTabs) {
         if (temporaryTab?.id != null) {
           temporaryTabIds.push(temporaryTab.id);
         }
@@ -585,9 +595,7 @@ function runTilePanesSerialized(msg) {
           ? flowedRects[i]
           : (fullRects[slotIdx] || fullRects[fullRects.length - 1]);
 
-        const winId = await moveTabToWindowSlot(slot.tabId, slot.windowId, rect, allWins);
-        const overlay = slot.overlay || { muted: true, volume: 0 };
-        await setTabMaximizedState(slot.tabId, true, overlay);
+        const winId = await moveTabToWindowSlot(slot.tabId, slot.windowId, rect, allWins, tabInfos[i]);
         const placedWindow = winId != null
           ? await api.windows.get(winId).catch(() => null)
           : null;
@@ -611,6 +619,15 @@ function runTilePanesSerialized(msg) {
     } finally {
       if (temporaryTabIds.length > 0) {
         await Promise.all(temporaryTabIds.map((tabId) => api.tabs.remove(tabId).catch(() => {})));
+      }
+    }
+
+    if (msg.raisePaneWindows) {
+      const raisedWindowIds = new Set();
+      for (const entry of updated) {
+        if (entry.windowId == null || raisedWindowIds.has(entry.windowId)) continue;
+        raisedWindowIds.add(entry.windowId);
+        await api.windows.update(entry.windowId, { focused: true }).catch(() => {});
       }
     }
 
