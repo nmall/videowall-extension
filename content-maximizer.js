@@ -9,6 +9,7 @@
   let isInActiveLayout = false;
   let rafId = null;
   let isApplying = false;
+  let playbackBindings = null;
   const prunedStyleSnapshots = new Map();
   const videoAudioSnapshots = new Map();
 
@@ -106,8 +107,18 @@
       }
     }
     if (!keepHud) {
+      clearPlaybackBindings();
       document.getElementById(HUD_ID)?.remove();
     }
+  }
+
+  function clearPlaybackBindings() {
+    if (!playbackBindings) return;
+    const { video, listeners } = playbackBindings;
+    for (const [eventName, listener] of listeners) {
+      video.removeEventListener(eventName, listener);
+    }
+    playbackBindings = null;
   }
 
   function injectHudStyle() {
@@ -182,6 +193,12 @@
         accent-color: #3b82f6 !important;
         cursor: pointer !important;
       }
+
+      .vw-scrubber {
+        width: 180px !important;
+        accent-color: #3b82f6 !important;
+        cursor: pointer !important;
+      }
     ` + (style.dataset.vwMaxRules === "1" ? getMaximizedCssRules() : "");
   }
 
@@ -243,6 +260,7 @@
     if (window.self !== window.top) return;
     if (!isInActiveLayout && !isPaneMaximized) return;
 
+    clearPlaybackBindings();
     injectHudStyle();
 
     let hud = document.getElementById(HUD_ID);
@@ -326,6 +344,39 @@
     const right = document.createElement("div");
     right.className = "vw-row";
 
+    const playButton = document.createElement("button");
+    playButton.type = "button";
+    playButton.className = "vw-btn";
+    playButton.disabled = !videoEl;
+    playButton.setAttribute("aria-label", "Play or pause video");
+    playButton.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!videoEl) return;
+      if (videoEl.paused || videoEl.ended) {
+        videoEl.play()?.catch(() => {});
+      } else {
+        videoEl.pause();
+      }
+    });
+
+    const scrubber = document.createElement("input");
+    scrubber.type = "range";
+    scrubber.min = "0";
+    scrubber.max = "1000";
+    scrubber.step = "1";
+    scrubber.className = "vw-scrubber";
+    scrubber.setAttribute("aria-label", "Seek video");
+    scrubber.disabled = !videoEl || !Number.isFinite(videoEl.duration) || videoEl.duration <= 0;
+    scrubber.addEventListener("pointerdown", (e) => e.stopPropagation());
+    scrubber.addEventListener("click", (e) => e.stopPropagation());
+    scrubber.addEventListener("input", (e) => {
+      e.stopPropagation();
+      if (!videoEl || !Number.isFinite(videoEl.duration) || videoEl.duration <= 0) return;
+      try {
+        videoEl.currentTime = (Number(scrubber.value) / 1000) * videoEl.duration;
+      } catch (_) {}
+    });
+
     const muteBtn = document.createElement("button");
     muteBtn.type = "button";
     muteBtn.className = "vw-btn";
@@ -338,6 +389,34 @@
     slider.step = "0.02";
     slider.className = "vw-slider";
     slider.value = String(vol);
+
+    if (videoEl) {
+      const updatePlaybackControls = () => {
+        const duration = videoEl.duration;
+        const hasDuration = Number.isFinite(duration) && duration > 0;
+        playButton.textContent = videoEl.paused || videoEl.ended ? "▶" : "⏸";
+        playButton.title = videoEl.paused || videoEl.ended ? "Play" : "Pause";
+        scrubber.disabled = !hasDuration;
+        scrubber.value = hasDuration
+          ? String(Math.round((videoEl.currentTime / duration) * 1000))
+          : "0";
+        scrubber.title = hasDuration
+          ? `${Math.floor(videoEl.currentTime)} / ${Math.floor(duration)} seconds`
+          : "Seeking unavailable";
+      };
+      const eventNames = ["timeupdate", "durationchange", "loadedmetadata", "play", "pause", "ended", "emptied"];
+      const listeners = eventNames.map((eventName) => {
+        const listener = updatePlaybackControls;
+        videoEl.addEventListener(eventName, listener);
+        return [eventName, listener];
+      });
+      playbackBindings = { video: videoEl, listeners };
+      updatePlaybackControls();
+    } else {
+      playButton.textContent = "▶";
+      playButton.title = "No video available";
+      scrubber.title = "Seeking unavailable";
+    }
 
     muteBtn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -371,7 +450,7 @@
       }).catch(() => {});
     });
 
-    right.append(muteBtn, slider);
+    right.append(playButton, scrubber, muteBtn, slider);
     hud.append(left, right);
   }
 
