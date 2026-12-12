@@ -199,6 +199,56 @@
         accent-color: #3b82f6 !important;
         cursor: pointer !important;
       }
+
+      .vw-btn:disabled {
+        opacity: 0.45 !important;
+        cursor: default !important;
+      }
+
+      @media (max-width: 760px) {
+        #${HUD_ID} {
+          top: 4px !important;
+          left: 4px !important;
+          right: 4px !important;
+          display: grid !important;
+          grid-template-columns: minmax(0, 1fr) !important;
+          gap: 4px !important;
+          padding: 4px 6px !important;
+        }
+
+        #${HUD_ID} > .vw-row:first-child {
+          width: 100% !important;
+          flex-wrap: nowrap !important;
+          overflow-x: auto !important;
+          scrollbar-width: none !important;
+          gap: 4px !important;
+        }
+
+        #${HUD_ID} > .vw-row:last-child {
+          width: 100% !important;
+          display: grid !important;
+          grid-template-columns: auto minmax(48px, 1fr) auto 64px !important;
+          gap: 4px !important;
+        }
+
+        #${HUD_ID} .vw-btn {
+          flex: 0 0 auto !important;
+          padding: 2px 5px !important;
+          font-size: 11px !important;
+        }
+
+        #${HUD_ID} .vw-badge {
+          flex: 0 0 auto !important;
+          padding: 2px 5px !important;
+          font-size: 10px !important;
+        }
+
+        #${HUD_ID} .vw-scrubber,
+        #${HUD_ID} .vw-slider {
+          width: 100% !important;
+          min-width: 0 !important;
+        }
+      }
     ` + (style.dataset.vwMaxRules === "1" ? getMaximizedCssRules() : "");
   }
 
