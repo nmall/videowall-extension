@@ -13,7 +13,7 @@ A Firefox Manifest V3 WebExtension for arranging video tabs in separate browser 
 - Maximize a video within its window, then restore page styles and audio when it leaves the layout.
 - Remember the pre-layout tab order, active tabs, and window bounds for **Unload All** restoration.
 
-## Install for Development
+## Install for Development 
 
 1. Open `about:debugging#/runtime/this-firefox` in Firefox.
 2. Select **This Firefox** and **Load Temporary Add-on...**.
