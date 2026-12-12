@@ -1,40 +1,41 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <title>VideoWall Multi-Window Controller</title>
-  <link rel="stylesheet" href="grid.css">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VideoWall Multi-Window Tiler</title>
+  <link rel="stylesheet" href="grid.css" />
 </head>
 <body>
-  <header id="toolbar">
+  <header class="toolbar">
     <div class="toolbar-group">
-      <strong>Layout:</strong>
+      <label for="layout-preset">Layout:</label>
       <select id="layout-preset">
-        <option value="2x2" selected>2x2 Grid (4 Panes)</option>
+        <option value="2x2" selected>2x2 Grid</option>
         <option value="1x2">1x2 Side-by-Side</option>
         <option value="2x1">2x1 Stacked</option>
-        <option value="3x3">3x3 Grid (9 Panes)</option>
-        <option value="hero-left">1 Main Left + Side Stack</option>
-        <option value="hero-top">1 Main Top + Bottom Row</option>
+        <option value="3x3">3x3 Grid</option>
+        <option value="hero-left">Hero Left</option>
+        <option value="hero-top">Hero Top</option>
       </select>
-      <button id="btn-add-pane" title="Add Pane">+ Pane</button>
-      <button id="btn-remove-pane" title="Remove Last Pane">- Pane</button>
-      <button id="btn-tile-now" title="Position Windows Now">🪟 Tile Windows</button>
+
+      <button id="btn-add-pane" type="button">+ Pane</button>
+      <button id="btn-remove-pane" type="button">- Pane</button>
+      <button id="btn-tile-now" type="button">🪟 Tile Windows</button>
     </div>
 
     <div class="toolbar-group">
-      <strong>Global:</strong>
-      <button id="btn-mute-all">🔇 Mute All</button>
-      <button id="btn-unmute-all">🔊 Unmute All</button>
-      <button id="btn-reload-all">🔄 Reload All</button>
-      <button id="btn-unload-all">⏹ Unload All</button>
+      <span>Promote Targets:</span>
+      <select id="promote-target-1" aria-label="Promote Target 1"></select>
+      <select id="promote-target-2" aria-label="Promote Target 2"></select>
+      <select id="promote-target-3" aria-label="Promote Target 3"></select>
     </div>
 
     <div class="toolbar-group">
-      <strong>Promote Targets:</strong>
-      <label>P1: <select id="promote-target-1" class="promote-cfg"></select></label>
-      <label>P2: <select id="promote-target-2" class="promote-cfg"></select></label>
-      <label>P3: <select id="promote-target-3" class="promote-cfg"></select></label>
+      <button id="btn-mute-all" type="button">🔇 Mute All</button>
+      <button id="btn-unmute-all" type="button">🔊 Unmute All</button>
+      <button id="btn-reload-all" type="button">🔄 Reload All</button>
+      <button id="btn-unload-all" type="button">⏹ Unload All</button>
     </div>
   </header>
 
@@ -43,9 +44,9 @@
   <dialog id="tab-picker-modal">
     <div class="modal-header">
       <h3>Select Video Tab</h3>
-      <button id="btn-close-modal">✕</button>
+      <button id="btn-close-modal" type="button">✕</button>
     </div>
-    <div id="tab-list">Scanning open tabs for videos...</div>
+    <div id="tab-list"></div>
   </dialog>
 
   <script src="grid.js"></script>

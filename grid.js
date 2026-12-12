@@ -7,10 +7,10 @@ const controllerWindowId = params.get("controllerWindowId")
 
 let myTabId = null;
 let panes = [
-  { id: 0, tabId: null, windowId: null, title: "", url: "" },
-  { id: 1, tabId: null, windowId: null, title: "", url: "" },
-  { id: 2, tabId: null, windowId: null, title: "", url: "" },
-  { id: 3, tabId: null, windowId: null, title: "", url: "" }
+  { id: 0, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 },
+  { id: 1, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 },
+  { id: 2, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 },
+  { id: 3, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 }
 ];
 
 let promoteTargets = [0, 1, 2];
@@ -25,10 +25,36 @@ async function init() {
   const selfTab = await api.tabs.getCurrent?.();
   myTabId = selfTab?.id ?? null;
 
+  api.runtime.sendMessage({ type: "REGISTER_CONTROLLER_TAB" }).catch(() => {});
+  api.runtime.onMessage.addListener(handleControllerMessages);
+
   updatePromoteDropdowns();
   renderGrid();
   bindGlobalEvents();
   await notifyActiveLayoutTabs();
+}
+
+function handleControllerMessages(msg) {
+  if (msg.type === "PROMOTE_FROM_WINDOW") {
+    const srcIdx = msg.sourceTabId != null
+      ? panes.findIndex((p) => p.tabId === msg.sourceTabId)
+      : msg.sourcePaneIndex;
+    const dstIdx = msg.targetPaneIndex;
+    if (srcIdx >= 0 && dstIdx >= 0 && srcIdx < panes.length && dstIdx < panes.length && srcIdx !== dstIdx) {
+      swapPanes(srcIdx, dstIdx, dstIdx);
+    }
+  } else if (msg.type === "WINDOW_AUDIO_CHANGED") {
+    const idx = msg.sourceTabId != null
+      ? panes.findIndex((p) => p.tabId === msg.sourceTabId)
+      : msg.paneIndex;
+    if (idx >= 0 && panes[idx]) {
+      panes[idx].muted = Boolean(msg.muted);
+      if (typeof msg.volume === "number") {
+        panes[idx].volume = msg.volume;
+      }
+      renderGrid();
+    }
+  }
 }
 
 function updatePromoteDropdowns() {
@@ -42,9 +68,10 @@ function updatePromoteDropdowns() {
       if (promoteTargets[idx] === paneIdx) opt.selected = true;
       select.appendChild(opt);
     });
-    select.onchange = (e) => {
+    select.onchange = async (e) => {
       promoteTargets[idx] = parseInt(e.target.value, 10);
       renderGrid();
+      await syncTileWindows();
     };
   });
 }
@@ -57,11 +84,18 @@ async function notifyActiveLayoutTabs() {
   }).catch(() => {});
 }
 
-async function syncTileWindows(focusTabId = null) {
+async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefreshWindows = false } = {}) {
   const slots = panes.map((p, paneIndex) => ({
     paneIndex,
     tabId: p.tabId,
-    windowId: p.windowId
+    windowId: p.windowId,
+    overlay: {
+      paneIndex,
+      promoteTargets,
+      paneCount: panes.length,
+      muted: Boolean(p.muted),
+      volume: typeof p.volume === "number" ? p.volume : 1
+    }
   }));
 
   const res = await api.runtime.sendMessage({
@@ -69,7 +103,9 @@ async function syncTileWindows(focusTabId = null) {
     controllerWindowId,
     layout: layoutSelect.value,
     slots,
-    focusTabId
+    focusTabId,
+    addedTabIds,
+    forceRefreshWindows
   }).catch(() => null);
 
   if (Array.isArray(res?.slots)) {
@@ -83,7 +119,7 @@ async function syncTileWindows(focusTabId = null) {
 }
 
 async function swapPanes(idxA, idxB, focusTargetIdx = null) {
-  const fields = ["tabId", "windowId", "title", "url"];
+  const fields = ["tabId", "windowId", "title", "url", "muted", "volume"];
   for (const key of fields) {
     const tmp = panes[idxA][key];
     panes[idxA][key] = panes[idxB][key];
@@ -92,7 +128,7 @@ async function swapPanes(idxA, idxB, focusTargetIdx = null) {
   renderGrid();
 
   const focusTabId = focusTargetIdx != null ? panes[focusTargetIdx]?.tabId : null;
-  await syncTileWindows(focusTabId);
+  await syncTileWindows({ focusTabId });
 }
 
 function renderGrid() {
@@ -153,22 +189,25 @@ function renderGrid() {
       api.runtime.sendMessage({ type: "RELOAD_TAB", tabId: pane.tabId }).catch(() => {});
     };
 
-    const unloadBtn = document.createElement("button");
-    unloadBtn.textContent = "✕";
-    unloadBtn.title = "Close Video Tab & Clear Pane";
-    unloadBtn.onclick = async () => {
-      if (pane.tabId) {
-        api.runtime.sendMessage({ type: "CLOSE_TAB", tabId: pane.tabId }).catch(() => {});
-      }
+    const removeFromLayoutBtn = document.createElement("button");
+    removeFromLayoutBtn.textContent = "✕";
+    removeFromLayoutBtn.title = "Remove from Layout (Keep Window Open)";
+    removeFromLayoutBtn.onclick = async () => {
+      const removedTabId = pane.tabId;
       pane.tabId = null;
       pane.windowId = null;
       pane.title = "";
       pane.url = "";
+      pane.muted = false;
+      pane.volume = 1;
       renderGrid();
+      if (removedTabId) {
+        await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: removedTabId }).catch(() => {});
+      }
       await notifyActiveLayoutTabs();
     };
 
-    actions.append(pickBtn, reloadBtn, unloadBtn);
+    actions.append(pickBtn, reloadBtn, removeFromLayoutBtn);
     header.append(badge, actions);
     paneEl.appendChild(header);
 
@@ -182,7 +221,8 @@ function renderGrid() {
 
       const metaEl = document.createElement("div");
       metaEl.className = "pane-meta";
-      metaEl.textContent = `Tab #${pane.tabId}${pane.windowId ? ` • Window #${pane.windowId}` : ""}`;
+      const volPct = Math.round((pane.muted ? 0 : (pane.volume ?? 1)) * 100);
+      metaEl.textContent = `Tab #${pane.tabId}${pane.windowId ? ` • Window #${pane.windowId}` : ""} • ${pane.muted ? "Muted" : `${volPct}%`}`;
 
       const focusBtn = document.createElement("button");
       focusBtn.className = "btn-focus";
@@ -256,13 +296,23 @@ async function openTabPicker(paneIndex) {
     item.appendChild(meta);
 
     item.onclick = async () => {
-      panes[activePickerPaneIndex].tabId = tab.tabId;
-      panes[activePickerPaneIndex].windowId = tab.windowId;
-      panes[activePickerPaneIndex].title = tab.title;
-      panes[activePickerPaneIndex].url = tab.url;
+      const targetPane = panes[activePickerPaneIndex];
+      const previousTabId = targetPane.tabId;
+      const wasSameTab = previousTabId === tab.tabId;
+      targetPane.tabId = tab.tabId;
+      targetPane.windowId = tab.windowId;
+      targetPane.title = tab.title;
+      targetPane.url = tab.url;
+      targetPane.muted = false;
+      targetPane.volume = 1;
       modal.close();
       renderGrid();
-      await syncTileWindows();
+      if (previousTabId && !wasSameTab) {
+        await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: previousTabId }).catch(() => {});
+      }
+      await syncTileWindows({
+        addedTabIds: wasSameTab ? [] : [tab.tabId]
+      });
     };
     tabListEl.appendChild(item);
   });
@@ -271,12 +321,17 @@ async function openTabPicker(paneIndex) {
 function setMuteAll(muted) {
   panes.forEach((pane) => {
     if (!pane.tabId) return;
+    pane.muted = Boolean(muted);
+    if (!muted && (pane.volume == null || pane.volume === 0)) {
+      pane.volume = 1;
+    }
     api.runtime.sendMessage({
       type: "SET_TAB_MUTE",
       tabId: pane.tabId,
       muted
     }).catch(() => {});
   });
+  renderGrid();
 }
 
 function bindGlobalEvents() {
@@ -288,16 +343,15 @@ function bindGlobalEvents() {
 
     const requiredCount = val === "3x3" ? 9 : (val === "1x2" || val === "2x1") ? 2 : 4;
     while (panes.length < requiredCount) {
-      panes.push({ id: panes.length, tabId: null, windowId: null, title: "", url: "" });
+      panes.push({ id: panes.length, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 });
     }
     updatePromoteDropdowns();
     renderGrid();
-    await notifyActiveLayoutTabs();
     await syncTileWindows();
   };
 
   document.getElementById("btn-add-pane").onclick = async () => {
-    panes.push({ id: panes.length, tabId: null, windowId: null, title: "", url: "" });
+    panes.push({ id: panes.length, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 });
     gridContainer.style.gridTemplateColumns = `repeat(${Math.ceil(Math.sqrt(panes.length))}, 1fr)`;
     gridContainer.style.gridTemplateRows = "";
     updatePromoteDropdowns();
@@ -307,15 +361,17 @@ function bindGlobalEvents() {
 
   document.getElementById("btn-remove-pane").onclick = async () => {
     if (panes.length > 1) {
-      panes.pop();
+      const removed = panes.pop();
       updatePromoteDropdowns();
       renderGrid();
-      await notifyActiveLayoutTabs();
+      if (removed?.tabId) {
+        await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: removed.tabId }).catch(() => {});
+      }
       await syncTileWindows();
     }
   };
 
-  document.getElementById("btn-tile-now").onclick = () => syncTileWindows();
+  document.getElementById("btn-tile-now").onclick = () => syncTileWindows({ forceRefreshWindows: true });
   document.getElementById("btn-mute-all").onclick = () => setMuteAll(true);
   document.getElementById("btn-unmute-all").onclick = () => setMuteAll(false);
 
@@ -327,16 +383,22 @@ function bindGlobalEvents() {
   };
 
   document.getElementById("btn-unload-all").onclick = async () => {
+    const removedTabIds = [];
     panes.forEach((pane) => {
       if (pane.tabId) {
-        api.runtime.sendMessage({ type: "CLOSE_TAB", tabId: pane.tabId }).catch(() => {});
+        removedTabIds.push(pane.tabId);
       }
       pane.tabId = null;
       pane.windowId = null;
       pane.title = "";
       pane.url = "";
+      pane.muted = false;
+      pane.volume = 1;
     });
     renderGrid();
+    for (const tabId of removedTabIds) {
+      await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId }).catch(() => {});
+    }
     await notifyActiveLayoutTabs();
   };
 
