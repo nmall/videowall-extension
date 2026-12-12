@@ -215,21 +215,15 @@ async function restoreLayoutState() {
 
 async function openOrFocusControllerTab(callerWindowId = null) {
   const baseUrl = api.runtime.getURL("grid.html");
+  const existing = await findControllerTab(baseUrl);
 
-  if (controllerTabId != null) {
-    try {
-      const existing = await api.tabs.get(controllerTabId);
-      if (existing?.id != null) {
-        await api.tabs.update(existing.id, { active: true }).catch(() => {});
-        if (existing.windowId != null) {
-          await api.windows.update(existing.windowId, { focused: true }).catch(() => {});
-        }
-        api.tabs.sendMessage(existing.id, { type: "FLUSH_PENDING_COMMANDS" }).catch(() => {});
-        return existing;
-      }
-    } catch (_) {
-      controllerTabId = null;
+  if (existing?.id != null) {
+    await api.tabs.update(existing.id, { active: true }).catch(() => {});
+    if (existing.windowId != null) {
+      await api.windows.update(existing.windowId, { focused: true }).catch(() => {});
     }
+    api.tabs.sendMessage(existing.id, { type: "FLUSH_PENDING_COMMANDS" }).catch(() => {});
+    return existing;
   }
 
   const url = callerWindowId != null
@@ -248,10 +242,24 @@ async function openOrFocusControllerTab(callerWindowId = null) {
   return created;
 }
 
-async function dispatchToController(msg) {
+async function findControllerTab(baseUrl = api.runtime.getURL("grid.html")) {
   if (controllerTabId != null) {
+    const knownTab = await api.tabs.get(controllerTabId).catch(() => null);
+    if (knownTab?.url?.startsWith(baseUrl)) return knownTab;
+    controllerTabId = null;
+  }
+
+  const tabs = await api.tabs.query({}).catch(() => []);
+  const existing = tabs.find((tab) => tab.url?.startsWith(baseUrl)) || null;
+  controllerTabId = existing?.id ?? null;
+  return existing;
+}
+
+async function dispatchToController(msg) {
+  const existing = await findControllerTab();
+  if (existing?.id != null) {
     try {
-      await api.tabs.sendMessage(controllerTabId, msg);
+      await api.tabs.sendMessage(existing.id, msg);
       return true;
     } catch (_) {}
   }
@@ -910,13 +918,16 @@ api.runtime.onMessage.addListener((msg, sender) => {
   }
 
   if (msg.type === "GET_LAYOUT_STATE") {
-    if (controllerTabId != null) {
-      return api.tabs.sendMessage(controllerTabId, { type: "GET_LAYOUT_STATE" }).catch(() => ({
-        paneCount: 6,
-        occupiedPanes: []
-      }));
-    }
-    return Promise.resolve({ paneCount: 6, occupiedPanes: [] });
+    return (async () => {
+      const controller = await findControllerTab();
+      if (controller?.id != null) {
+        return api.tabs.sendMessage(controller.id, { type: "GET_LAYOUT_STATE" }).catch(() => ({
+          paneCount: 6,
+          occupiedPanes: []
+        }));
+      }
+      return { paneCount: 6, occupiedPanes: [] };
+    })();
   }
 
   if (
