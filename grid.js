@@ -117,11 +117,12 @@ async function applyAddTabCommand(msg) {
 
   const previousTabId = panes[idx].tabId;
   const wasSameTab = previousTabId === tab.tabId;
+  const slotWindowId = panes[idx].windowId ?? null;
 
   panes[idx] = {
     id: idx,
     tabId: tab.tabId,
-    windowId: tab.windowId ?? null,
+    windowId: slotWindowId,
     title: tab.title || `Tab #${tab.tabId}`,
     url: tab.url || "",
     muted: true,
@@ -225,6 +226,7 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
   const res = await api.runtime.sendMessage({
     type: "TILE_PANES",
     controllerWindowId,
+    devicePixelRatio: window.devicePixelRatio,
     layout: layoutSelect.value,
     reflow: Boolean(reflowToggle?.checked),
     totalPanes: panes.length,
@@ -233,6 +235,22 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
     addedTabIds,
     forceRefreshWindows
   }).catch(() => null);
+
+  if (res?.geometry) {
+    const placementGeometry = {
+      controllerScreen: {
+        left: window.screen.availLeft,
+        top: window.screen.availTop,
+        width: window.screen.width,
+        height: window.screen.height,
+        availWidth: window.screen.availWidth,
+        availHeight: window.screen.availHeight,
+        devicePixelRatio: window.devicePixelRatio
+      },
+      ...res.geometry
+    };
+    console.info(`[VideoWall] placement geometry\n${JSON.stringify(placementGeometry, null, 2)}`);
+  }
 
   if (Array.isArray(res?.slots)) {
     for (const s of res.slots) {
@@ -245,7 +263,10 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
 }
 
 async function swapPanes(idxA, idxB, focusTargetIdx = null) {
-  const fields = ["tabId", "windowId", "title", "url", "muted", "volume"];
+  const fields = ["tabId", "title", "url", "muted", "volume"];
+  if (!panes[idxA].tabId || !panes[idxB].tabId) {
+    fields.push("windowId");
+  }
   for (const key of fields) {
     const tmp = panes[idxA][key];
     panes[idxA][key] = panes[idxB][key];
@@ -254,7 +275,7 @@ async function swapPanes(idxA, idxB, focusTargetIdx = null) {
   renderGrid();
 
   const focusTabId = focusTargetIdx != null ? panes[focusTargetIdx]?.tabId : null;
-  await syncTileWindows({ focusTabId });
+  await syncTileWindows({ focusTabId, forceRefreshWindows: true });
 }
 
 function renderGrid() {
@@ -382,9 +403,10 @@ async function assignTabToPane(paneIndex, tab, { shouldTile = true } = {}) {
   const targetPane = panes[idx];
   const previousTabId = targetPane.tabId;
   const wasSameTab = previousTabId === tab.tabId;
+  const slotWindowId = targetPane.windowId ?? null;
 
   targetPane.tabId = tab.tabId;
-  targetPane.windowId = tab.windowId ?? null;
+  targetPane.windowId = slotWindowId;
   targetPane.title = tab.title || `Tab #${tab.tabId}`;
   targetPane.url = tab.url || "";
   targetPane.muted = true;

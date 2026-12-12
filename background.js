@@ -285,7 +285,7 @@ function computeSlotRects(count, layout, area) {
   if (layout === "hero-stack") {
     const heroW = Math.min(w - 200, Math.max(Math.floor(w * 0.56), Math.floor(h * (16 / 9) * 0.65)));
     const remW = Math.max(240, w - heroW);
-    const secW = Math.floor(remW * 0.56);
+    const secW = count === 2 ? remW : Math.floor(remW * 0.56);
     const tertW = Math.max(120, remW - secW);
 
     rawRects.push({ left: leftBase, top: topBase, width: heroW, height: h });
@@ -385,17 +385,19 @@ function computeSlotRects(count, layout, area) {
     }
   } else {
     const cols = layout === "3x3" ? 3 : Math.ceil(Math.sqrt(count));
-    const rows = layout === "3x3" ? 3 : Math.ceil(count / cols);
+    const rows = Math.ceil(count / cols);
     const cw = Math.floor(w / cols);
     const ch = Math.floor(h / rows);
 
     for (let i = 0; i < count; i++) {
-      const c = i % cols;
       const r = Math.floor(i / cols);
+      const rowCount = Math.min(cols, count - r * cols);
+      const rowWidth = w / rowCount;
+      const c = i % cols;
       rawRects.push({
-        left: leftBase + c * cw,
+        left: leftBase + c * rowWidth,
         top: topBase + r * ch,
-        width: c === cols - 1 ? w - c * cw : cw,
+        width: c === rowCount - 1 ? w - c * rowWidth : rowWidth,
         height: r === rows - 1 ? h - r * ch : ch
       });
     }
@@ -431,26 +433,42 @@ async function moveTabToWindowSlot(tabId, existingWindowId, rect, allWins) {
     return null;
   }
 
-  let winId = existingWindowId ?? tabInfo.windowId;
+  let winId = existingWindowId;
   const winObj = allWins.find((w) => w.id === winId) || null;
 
-  if (!winObj) {
+  if (winId == null || !winObj) {
     const created = await api.windows.create({
       tabId,
-      left: rect.left,
-      top: rect.top,
+      left: 0,
+      top: 0,
       width: rect.width,
-      height: rect.height
+      height: rect.height,
+      focused: false
     });
     winId = created?.id ?? null;
+    let placedWin = created;
+    if (winId != null) {
+      placedWin = await api.windows.update(winId, {
+        left: 0,
+        top: 0,
+        width: rect.width,
+        height: rect.height
+      }).catch(() => created);
+    }
+    if (winId != null && (rect.left !== 0 || rect.top !== 0)) {
+      placedWin = await api.windows.update(winId, {
+        left: rect.left,
+        top: rect.top
+      }).catch(() => placedWin);
+    }
     invalidateCaches();
     if (winId != null) {
       allWins.push({
         id: winId,
-        left: created?.left ?? rect.left,
-        top: created?.top ?? rect.top,
-        width: created?.width ?? rect.width,
-        height: created?.height ?? rect.height
+        left: placedWin?.left ?? rect.left,
+        top: placedWin?.top ?? rect.top,
+        width: placedWin?.width ?? rect.width,
+        height: placedWin?.height ?? rect.height
       });
     }
   } else {
@@ -476,42 +494,124 @@ async function moveTabToWindowSlot(tabId, existingWindowId, rect, allWins) {
 
 function runTilePanesSerialized(msg) {
   tilingPromise = tilingPromise.then(async () => {
-    const area = {
-      left: typeof screen?.availLeft === "number" ? screen.availLeft : 0,
-      top: typeof screen?.availTop === "number" ? screen.availTop : 0,
-      width: screen?.availWidth || 1280,
-      height: screen?.availHeight || 800
-    };
-
     const layout = msg.layout || "hero-stack";
     const reflow = Boolean(msg.reflow);
     const totalPanes = Math.max(msg.totalPanes || msg.slots.length, 1);
     const activeSlots = msg.slots.filter((s) => s.tabId != null);
+    let targetScreen = null;
+    const referenceSlot = activeSlots.find((slot) => slot.paneIndex === 0) || activeSlots[0];
+    if (referenceSlot?.tabId != null && api.scripting?.executeScript) {
+      const screenResults = await api.scripting.executeScript({
+        target: { tabId: referenceSlot.tabId },
+        func: () => ({
+          devicePixelRatio: window.devicePixelRatio,
+          screen: {
+            left: window.screen.availLeft,
+            top: window.screen.availTop,
+            width: window.screen.width,
+            height: window.screen.height,
+            availWidth: window.screen.availWidth,
+            availHeight: window.screen.availHeight
+          },
+          window: {
+            screenX: window.screenX,
+            screenY: window.screenY,
+            outerWidth: window.outerWidth,
+            outerHeight: window.outerHeight
+          }
+        })
+      }).catch(() => []);
+      targetScreen = screenResults?.[0]?.result ?? null;
+    }
+    const targetBounds = targetScreen?.screen;
+    const hasTargetBounds = Number.isFinite(targetBounds?.width) && targetBounds.width > 0 &&
+      Number.isFinite(targetBounds?.height) && targetBounds.height > 0;
+    const areaSource = hasTargetBounds ? "target-pane-screen" : "background-screen";
+    const area = hasTargetBounds
+      ? {
+          left: targetBounds.left ?? 0,
+          top: targetBounds.top ?? 0,
+          width: targetBounds.availWidth || targetBounds.width,
+          height: targetBounds.availHeight || targetBounds.height
+        }
+      : {
+          left: typeof screen?.availLeft === "number" ? screen.availLeft : 0,
+          top: typeof screen?.availTop === "number" ? screen.availTop : 0,
+          width: screen?.availWidth || 1280,
+          height: screen?.availHeight || 800
+        };
+    const activeSpan = activeSlots.reduce((span, slot, index) => {
+      const paneIndex = typeof slot.paneIndex === "number" ? slot.paneIndex : index;
+      return Math.max(span, paneIndex + 1);
+    }, 0);
+    const layoutPaneCount = reflow ? activeSlots.length : Math.max(activeSpan, 1);
 
-    const fullRects = computeSlotRects(totalPanes, layout, area);
+    const fullRects = computeSlotRects(layoutPaneCount, layout, area);
     const flowedRects = computeSlotRects(activeSlots.length, layout, area);
 
     const allWins = await getCachedNormalWindows(Boolean(msg.forceRefreshWindows));
     const updated = [];
+    const geometry = [];
     const addedSet = new Set(Array.isArray(msg.addedTabIds) ? msg.addedTabIds : []);
+    const sourceWindowIds = new Set();
 
     await syncMaximizedTabs(activeSlots.map((s) => s.tabId));
 
-    for (let i = 0; i < activeSlots.length; i++) {
-      const slot = activeSlots[i];
-      const slotIdx = typeof slot.paneIndex === "number" ? slot.paneIndex : i;
-      const rect = reflow
-        ? flowedRects[i]
-        : (fullRects[slotIdx] || fullRects[fullRects.length - 1]);
+    for (const slot of activeSlots) {
+      const tabInfo = await api.tabs.get(slot.tabId).catch(() => null);
+      const targetWindowId = slot.windowId ?? tabInfo?.windowId;
+      if (tabInfo && tabInfo.windowId !== targetWindowId) {
+        sourceWindowIds.add(tabInfo.windowId);
+      }
+    }
 
-      const winId = await moveTabToWindowSlot(slot.tabId, slot.windowId, rect, allWins);
-      const overlay = slot.overlay || { muted: true, volume: 0 };
-      await setTabMaximizedState(slot.tabId, true, overlay);
-      updated.push({
-        paneIndex: slot.paneIndex,
-        tabId: slot.tabId,
-        windowId: winId
-      });
+    const temporaryTabIds = [];
+    try {
+      for (const windowId of sourceWindowIds) {
+        const temporaryTab = await api.tabs.create({
+          windowId,
+          url: "about:blank",
+          active: false
+        });
+        if (temporaryTab?.id != null) {
+          temporaryTabIds.push(temporaryTab.id);
+        }
+      }
+
+      for (let i = 0; i < activeSlots.length; i++) {
+        const slot = activeSlots[i];
+        const slotIdx = typeof slot.paneIndex === "number" ? slot.paneIndex : i;
+        const rect = reflow
+          ? flowedRects[i]
+          : (fullRects[slotIdx] || fullRects[fullRects.length - 1]);
+
+        const winId = await moveTabToWindowSlot(slot.tabId, slot.windowId, rect, allWins);
+        const overlay = slot.overlay || { muted: true, volume: 0 };
+        await setTabMaximizedState(slot.tabId, true, overlay);
+        const placedWindow = winId != null
+          ? await api.windows.get(winId).catch(() => null)
+          : null;
+        geometry.push({
+          paneIndex: slot.paneIndex,
+          windowId: winId,
+          target: rect,
+          actual: placedWindow ? {
+            left: placedWindow.left,
+            top: placedWindow.top,
+            width: placedWindow.width,
+            height: placedWindow.height
+          } : null
+        });
+        updated.push({
+          paneIndex: slot.paneIndex,
+          tabId: slot.tabId,
+          windowId: winId
+        });
+      }
+    } finally {
+      if (temporaryTabIds.length > 0) {
+        await Promise.all(temporaryTabIds.map((tabId) => api.tabs.remove(tabId).catch(() => {})));
+      }
     }
 
     const focusTargetTabId = msg.focusTabId || (addedSet.size === 1 ? Array.from(addedSet)[0] : null);
@@ -520,7 +620,20 @@ function runTilePanesSerialized(msg) {
       await bringTabAndWindowToFront(focusTargetTabId, targetEntry?.windowId ?? null);
     }
 
-    return { slots: updated };
+    return {
+      slots: updated,
+      geometry: {
+        area,
+        areaSource,
+        targetScreen,
+        layout,
+        reflow,
+        totalPanes,
+        activePanes: activeSlots.length,
+        layoutPanes: layoutPaneCount,
+        entries: geometry
+      }
+    };
   });
 
   return tilingPromise;
