@@ -60,6 +60,7 @@ async function captureLayoutSnapshot(tabInfo) {
         width: winInfo.width,
         height: winInfo.height,
         state: winInfo.state,
+        type: winInfo.type,
         focused: winInfo.focused,
         tabs: windowTabs.map((tab) => ({
           id: tab.id,
@@ -114,6 +115,7 @@ async function restoreLayoutState() {
         if (seedTabId == null || !(await api.tabs.get(seedTabId).catch(() => null))) continue;
         const createOpts = {
           tabId: seedTabId,
+          type: snapshot.type || "normal",
           left: 0,
           top: 0,
           width: snapshot.width || 800,
