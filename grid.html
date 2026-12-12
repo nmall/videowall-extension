@@ -11,13 +11,19 @@
     <div class="toolbar-group">
       <label for="layout-preset">Layout:</label>
       <select id="layout-preset">
-        <option value="2x2" selected>2x2 Grid</option>
+        <option value="hero-stack" selected>Hero + 2 Sec + 3 Tert (16:9)</option>
+        <option value="2x2">2x2 Grid</option>
         <option value="1x2">1x2 Side-by-Side</option>
         <option value="2x1">2x1 Stacked</option>
         <option value="3x3">3x3 Grid</option>
         <option value="hero-left">Hero Left</option>
         <option value="hero-top">Hero Top</option>
       </select>
+
+      <label class="toolbar-checkbox" for="reflow-toggle">
+        <input id="reflow-toggle" type="checkbox" />
+        Reflow
+      </label>
 
       <button id="btn-add-pane" type="button">+ Pane</button>
       <button id="btn-remove-pane" type="button">- Pane</button>
@@ -39,7 +45,7 @@
     </div>
   </header>
 
-  <main id="grid-container" class="layout-2x2"></main>
+  <main id="grid-container" class="layout-hero-stack"></main>
 
   <dialog id="tab-picker-modal">
     <div class="modal-header">

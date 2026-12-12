@@ -10,7 +10,9 @@ let panes = [
   { id: 0, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 },
   { id: 1, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 },
   { id: 2, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 },
-  { id: 3, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 }
+  { id: 3, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 },
+  { id: 4, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 },
+  { id: 5, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 }
 ];
 
 let promoteTargets = [0, 1, 2];
@@ -19,11 +21,16 @@ let dragSourceIndex = null;
 
 const gridContainer = document.getElementById("grid-container");
 const layoutSelect = document.getElementById("layout-preset");
+const reflowToggle = document.getElementById("reflow-toggle");
 const modal = document.getElementById("tab-picker-modal");
 
 async function init() {
   const selfTab = await api.tabs.getCurrent?.();
   myTabId = selfTab?.id ?? null;
+
+  if (reflowToggle) {
+    reflowToggle.checked = false;
+  }
 
   api.runtime.sendMessage({ type: "REGISTER_CONTROLLER_TAB" }).catch(() => {});
   api.runtime.onMessage.addListener(handleControllerMessages);
@@ -102,6 +109,8 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
     type: "TILE_PANES",
     controllerWindowId,
     layout: layoutSelect.value,
+    reflow: Boolean(reflowToggle?.checked),
+    totalPanes: panes.length,
     slots,
     focusTabId,
     addedTabIds,
@@ -205,6 +214,7 @@ function renderGrid() {
         await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: removedTabId }).catch(() => {});
       }
       await notifyActiveLayoutTabs();
+      await syncTileWindows();
     };
 
     actions.append(pickBtn, reloadBtn, removeFromLayoutBtn);
@@ -257,13 +267,22 @@ async function openTabPicker(paneIndex) {
   const videoTabs = await api.runtime.sendMessage({ type: "GET_VIDEO_TABS" });
 
   tabListEl.innerHTML = "";
-  const filtered = (videoTabs || []).filter((t) => t.tabId !== myTabId);
+  const currentPaneTabId = panes[paneIndex]?.tabId ?? null;
+  const selectedTabIds = new Set(
+    panes
+      .map((p, idx) => (idx === paneIndex ? null : p.tabId))
+      .filter((id) => id != null)
+  );
+
+  const filtered = (videoTabs || []).filter(
+    (t) => t.tabId !== myTabId && (!selectedTabIds.has(t.tabId) || t.tabId === currentPaneTabId)
+  );
 
   if (!filtered.length) {
     const msgEl = document.createElement("p");
     msgEl.style.padding = "10px";
     msgEl.style.color = "#a1a1aa";
-    msgEl.textContent = "No video tabs detected. Open a page with an HTML5 <video> and try again.";
+    msgEl.textContent = "No unassigned video tabs available. Open another video tab or unassign one from a pane.";
     tabListEl.appendChild(msgEl);
     return;
   }
@@ -341,7 +360,10 @@ function bindGlobalEvents() {
     gridContainer.style.gridTemplateColumns = "";
     gridContainer.style.gridTemplateRows = "";
 
-    const requiredCount = val === "3x3" ? 9 : (val === "1x2" || val === "2x1") ? 2 : 4;
+    const requiredCount =
+      val === "3x3" ? 9 :
+      val === "hero-stack" ? 6 :
+      (val === "1x2" || val === "2x1") ? 2 : 4;
     while (panes.length < requiredCount) {
       panes.push({ id: panes.length, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 });
     }
@@ -349,6 +371,12 @@ function bindGlobalEvents() {
     renderGrid();
     await syncTileWindows();
   };
+
+  if (reflowToggle) {
+    reflowToggle.onchange = async () => {
+      await syncTileWindows();
+    };
+  }
 
   document.getElementById("btn-add-pane").onclick = async () => {
     panes.push({ id: panes.length, tabId: null, windowId: null, title: "", url: "", muted: false, volume: 1 });
