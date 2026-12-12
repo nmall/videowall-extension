@@ -1,7 +1,13 @@
 const api = globalThis.browser ?? globalThis.chrome;
 
 let activeLayoutTabIds = new Set();
+let paneMaximizedTabIds = new Set();
 let activePaneOverlays = new Map();
+let layoutTabSnapshots = new Map();
+let layoutWindowSnapshots = new Map();
+let layoutWindowToPane = new Map();
+const windowsClosingDuringTile = new Set();
+let isRestoringLayout = false;
 let controllerTabId = null;
 let pendingLayoutCommands = [];
 let tilingPromise = Promise.resolve();
@@ -35,6 +41,176 @@ async function getCachedNormalWindows(forceRefresh = false) {
     fetchedAt: now
   };
   return windowCache.windows.map((w) => ({ ...w }));
+}
+
+async function captureLayoutSnapshot(tabInfo) {
+  if (!tabInfo?.id || layoutTabSnapshots.has(tabInfo.id)) return;
+  const winId = tabInfo.windowId;
+  let windowSnapshot = layoutWindowSnapshots.get(winId);
+  if (!windowSnapshot && winId != null) {
+    const [winInfo, windowTabs] = await Promise.all([
+      api.windows.get(winId).catch(() => null),
+      api.tabs.query({ windowId: winId }).catch(() => [])
+    ]);
+    if (winInfo) {
+      windowSnapshot = {
+        left: winInfo.left,
+        top: winInfo.top,
+        width: winInfo.width,
+        height: winInfo.height,
+        state: winInfo.state,
+        focused: winInfo.focused,
+        tabs: windowTabs.map((tab) => ({
+          id: tab.id,
+          index: tab.index,
+          active: Boolean(tab.active),
+          pinned: Boolean(tab.pinned)
+        }))
+      };
+      layoutWindowSnapshots.set(winId, windowSnapshot);
+    }
+  }
+
+  layoutTabSnapshots.set(tabInfo.id, {
+    windowId: winId,
+    index: tabInfo.index,
+    active: Boolean(tabInfo.active),
+    pinned: Boolean(tabInfo.pinned)
+  });
+}
+
+async function restoreLayoutState() {
+  tilingPromise = tilingPromise.catch((error) => {
+    console.error("[VideoWall] recovering tile queue before restore", error);
+  }).then(async () => {
+    isRestoringLayout = true;
+    const tabSnapshots = Array.from(layoutTabSnapshots.entries());
+    const windowIds = new Map();
+    const temporaryTabIds = [];
+
+    try {
+      await Promise.all(tabSnapshots.map(([tabId]) => setTabMaximizedState(tabId, false)));
+
+      for (const [originalWindowId, snapshot] of layoutWindowSnapshots) {
+        const existing = await api.windows.get(originalWindowId).catch(() => null);
+        if (existing) {
+          windowIds.set(originalWindowId, originalWindowId);
+          continue;
+        }
+
+        let seedTabId = null;
+        for (const originalTab of snapshot.tabs || []) {
+          if (await api.tabs.get(originalTab.id).catch(() => null)) {
+            seedTabId = originalTab.id;
+            break;
+          }
+        }
+        if (seedTabId == null || !await api.tabs.get(seedTabId).catch(() => null)) continue;
+        const created = await api.windows.create({
+          tabId: seedTabId,
+          left: 0,
+          top: 0,
+          width: snapshot.width || 800,
+          height: snapshot.height || 600,
+          focused: false
+        }).catch(() => null);
+        if (created?.id != null) {
+          windowIds.set(originalWindowId, created.id);
+        }
+      }
+
+      const currentWindowIds = new Set();
+      for (const [originalWindowId, snapshot] of layoutWindowSnapshots) {
+        const targetWindowId = windowIds.get(originalWindowId);
+        for (const originalTab of snapshot.tabs || []) {
+          const currentTab = await api.tabs.get(originalTab.id).catch(() => null);
+          if (currentTab) currentWindowIds.add(currentTab.windowId);
+        }
+        if (targetWindowId != null) currentWindowIds.add(targetWindowId);
+      }
+      const temporaryTabs = await Promise.all(Array.from(currentWindowIds, (windowId) => api.tabs.create({
+        windowId,
+        url: "about:blank",
+        active: false
+      }).catch(() => null)));
+      for (const temporaryTab of temporaryTabs) {
+        if (temporaryTab?.id != null) temporaryTabIds.push(temporaryTab.id);
+      }
+
+      for (const [originalWindowId, snapshot] of layoutWindowSnapshots) {
+        const targetWindowId = windowIds.get(originalWindowId);
+        if (targetWindowId == null) continue;
+        const originalTabs = [...(snapshot.tabs || [])].sort((a, b) => a.index - b.index);
+        for (const originalTab of originalTabs) {
+          const tabInfo = await api.tabs.get(originalTab.id).catch(() => null);
+          if (!tabInfo) continue;
+          if (tabInfo.windowId !== targetWindowId || tabInfo.index !== originalTab.index) {
+            await api.tabs.move(originalTab.id, {
+              windowId: targetWindowId,
+              index: originalTab.index
+            }).catch(() => {});
+          }
+          if (originalTab.pinned !== Boolean(tabInfo.pinned)) {
+            await api.tabs.update(originalTab.id, { pinned: originalTab.pinned }).catch(() => {});
+          }
+        }
+      }
+
+      if (temporaryTabIds.length > 0) {
+        await Promise.all(temporaryTabIds.map((tabId) => api.tabs.remove(tabId).catch(() => {})));
+        temporaryTabIds.length = 0;
+      }
+
+      for (const [originalWindowId, snapshot] of layoutWindowSnapshots) {
+        const targetWindowId = windowIds.get(originalWindowId);
+        if (targetWindowId == null) continue;
+        await api.windows.update(targetWindowId, { state: "normal" }).catch(() => {});
+        await api.windows.update(targetWindowId, {
+          left: 0,
+          top: 0,
+          width: snapshot.width,
+          height: snapshot.height
+        }).catch(() => {});
+        if (snapshot.left !== 0 || snapshot.top !== 0) {
+          await api.windows.update(targetWindowId, {
+            left: snapshot.left,
+            top: snapshot.top
+          }).catch(() => {});
+        }
+        if (snapshot.state && snapshot.state !== "normal") {
+          await api.windows.update(targetWindowId, { state: snapshot.state }).catch(() => {});
+        }
+      }
+
+      for (const snapshot of layoutWindowSnapshots.values()) {
+        const activeTab = (snapshot.tabs || []).find((tab) => tab.active);
+        if (activeTab && await api.tabs.get(activeTab.id).catch(() => null)) {
+          await api.tabs.update(activeTab.id, { active: true }).catch(() => {});
+        }
+      }
+      for (const [originalWindowId, snapshot] of layoutWindowSnapshots) {
+        const targetWindowId = windowIds.get(originalWindowId);
+        if (snapshot.focused && targetWindowId != null) {
+          await api.windows.update(targetWindowId, { focused: true }).catch(() => {});
+        }
+      }
+    } finally {
+      if (temporaryTabIds.length > 0) {
+        await Promise.all(temporaryTabIds.map((tabId) => api.tabs.remove(tabId).catch(() => {})));
+      }
+      layoutTabSnapshots.clear();
+      layoutWindowSnapshots.clear();
+      layoutWindowToPane.clear();
+      activeLayoutTabIds.clear();
+      paneMaximizedTabIds.clear();
+      activePaneOverlays.clear();
+      invalidateCaches();
+      isRestoringLayout = false;
+    }
+
+    return { ok: true };
+  });
+  return tilingPromise;
 }
 
 async function openOrFocusControllerTab(callerWindowId = null) {
@@ -111,25 +287,34 @@ async function ensureContentScript(tabId, skipIfPingOk = true) {
   }
 }
 
-async function setTabMaximizedState(tabId, enabled, overlay = null) {
-  if (enabled) {
+async function setTabMaximizedState(tabId, enabled, overlay = null, active = enabled) {
+  if (active) {
     activeLayoutTabIds.add(tabId);
+  } else {
+    activeLayoutTabIds.delete(tabId);
+  }
+
+  if (enabled) {
+    paneMaximizedTabIds.add(tabId);
     if (overlay) {
       activePaneOverlays.set(tabId, overlay);
     } else if (!activePaneOverlays.has(tabId)) {
       activePaneOverlays.set(tabId, { muted: true, volume: 0 });
     }
   } else {
-    activeLayoutTabIds.delete(tabId);
+    paneMaximizedTabIds.delete(tabId);
+  }
+  if (!active) {
     activePaneOverlays.delete(tabId);
   }
 
-  const effectiveOverlay = enabled
+  const effectiveOverlay = active
     ? (overlay || activePaneOverlays.get(tabId) || { muted: true, volume: 0 })
     : null;
   const message = {
     type: "SET_MAXIMIZED",
     enabled: Boolean(enabled),
+    active: Boolean(active),
     overlay: effectiveOverlay
   };
 
@@ -137,7 +322,7 @@ async function setTabMaximizedState(tabId, enabled, overlay = null) {
     await api.tabs.sendMessage(tabId, message);
     return;
   } catch (_) {
-    if (!enabled) return;
+    if (!active) return;
   }
 
   if (!await ensureContentScript(tabId, false)) return;
@@ -150,8 +335,9 @@ async function syncMaximizedTabs(nextActiveTabIds) {
 
   await Promise.all(removedTabIds.map((tabId) => setTabMaximizedState(tabId, false)));
   await Promise.all(Array.from(nextSet, (tabId) => {
+    const shouldMaximize = !activeLayoutTabIds.has(tabId) || paneMaximizedTabIds.has(tabId);
     const existingOverlay = activePaneOverlays.get(tabId) || { muted: true, volume: 0 };
-    return setTabMaximizedState(tabId, true, existingOverlay);
+    return setTabMaximizedState(tabId, shouldMaximize, existingOverlay, true);
   }));
 
   activeLayoutTabIds = nextSet;
@@ -172,9 +358,39 @@ if (api.tabs?.onUpdated) {
       await ensureContentScript(tabId, false);
       await api.tabs.sendMessage(tabId, {
         type: "SET_MAXIMIZED",
-        enabled: true,
+        enabled: paneMaximizedTabIds.has(tabId),
+        active: true,
         overlay
       }).catch(() => {});
+    }
+  });
+}
+
+if (api.windows?.onRemoved) {
+  api.windows.onRemoved.addListener((windowId) => {
+    invalidateCaches();
+    if (isRestoringLayout || windowsClosingDuringTile.has(windowId)) return;
+    const pane = layoutWindowToPane.get(windowId);
+    if (!pane) return;
+
+    layoutWindowToPane.delete(windowId);
+    activeLayoutTabIds.delete(pane.tabId);
+    paneMaximizedTabIds.delete(pane.tabId);
+    activePaneOverlays.delete(pane.tabId);
+    layoutTabSnapshots.delete(pane.tabId);
+
+    const message = {
+      type: "LAYOUT_WINDOW_CLOSED",
+      windowId,
+      paneIndex: pane.paneIndex,
+      tabId: pane.tabId
+    };
+    if (controllerTabId != null) {
+      api.tabs.sendMessage(controllerTabId, message).catch(() => {
+        pendingLayoutCommands.push(message);
+      });
+    } else {
+      pendingLayoutCommands.push(message);
     }
   });
 }
@@ -561,6 +777,7 @@ function runTilePanesSerialized(msg) {
     const addedSet = new Set(Array.isArray(msg.addedTabIds) ? msg.addedTabIds : []);
     const sourceWindowIds = new Set();
     const tabInfos = await Promise.all(activeSlots.map((slot) => api.tabs.get(slot.tabId).catch(() => null)));
+    await Promise.all(tabInfos.map((tabInfo) => captureLayoutSnapshot(tabInfo)));
 
     for (const slot of activeSlots) {
       activePaneOverlays.set(slot.tabId, slot.overlay || { muted: true, volume: 0 });
@@ -573,6 +790,10 @@ function runTilePanesSerialized(msg) {
       if (tabInfo && (targetWindowId == null || tabInfo.windowId !== targetWindowId)) {
         sourceWindowIds.add(tabInfo.windowId);
       }
+    }
+
+    for (const windowId of sourceWindowIds) {
+      windowsClosingDuringTile.add(windowId);
     }
 
     const temporaryTabIds = [];
@@ -616,9 +837,15 @@ function runTilePanesSerialized(msg) {
           windowId: winId
         });
       }
+      layoutWindowToPane = new Map(updated
+        .filter((entry) => entry.windowId != null)
+        .map((entry) => [entry.windowId, { paneIndex: entry.paneIndex, tabId: entry.tabId }]));
     } finally {
       if (temporaryTabIds.length > 0) {
         await Promise.all(temporaryTabIds.map((tabId) => api.tabs.remove(tabId).catch(() => {})));
+      }
+      for (const windowId of sourceWindowIds) {
+        windowsClosingDuringTile.delete(windowId);
       }
     }
 
@@ -732,6 +959,10 @@ api.runtime.onMessage.addListener((msg, sender) => {
     return runTilePanesSerialized(msg);
   }
 
+  if (msg.type === "RESTORE_LAYOUT") {
+    return restoreLayoutState();
+  }
+
   if (msg.type === "FOCUS_TAB_WINDOW" && msg.tabId) {
     return (async () => {
       try {
@@ -791,6 +1022,17 @@ api.runtime.onMessage.addListener((msg, sender) => {
       await setTabMaximizedState(msg.tabId, false);
       return { ok: true };
     })();
+  }
+
+  if (msg.type === "PANE_MAXIMIZE_CHANGED" && sender?.tab?.id != null) {
+    const tabId = sender.tab.id;
+    if (!activeLayoutTabIds.has(tabId)) return false;
+    if (msg.maximized) {
+      paneMaximizedTabIds.add(tabId);
+    } else {
+      paneMaximizedTabIds.delete(tabId);
+    }
+    return Promise.resolve({ ok: true });
   }
 
   return false;

@@ -117,7 +117,7 @@ async function applyAddTabCommand(msg) {
 
   const previousTabId = panes[idx].tabId;
   const wasSameTab = previousTabId === tab.tabId;
-  const slotWindowId = panes[idx].windowId ?? null;
+  const slotWindowId = panes[idx].windowId ?? (idx === 0 ? (tab.windowId ?? null) : null);
 
   panes[idx] = {
     id: idx,
@@ -145,6 +145,8 @@ async function flushPendingCommands() {
   for (const cmd of commands) {
     if (cmd.type === "ADD_TAB_TO_LAYOUT") {
       await applyAddTabCommand(cmd);
+    } else if (cmd.type === "LAYOUT_WINDOW_CLOSED") {
+      handleControllerMessages(cmd);
     }
   }
 }
@@ -173,6 +175,18 @@ function handleControllerMessages(msg) {
     syncTileWindows({ forceRefreshWindows: true });
   } else if (msg.type === "ADD_TAB_TO_LAYOUT") {
     applyAddTabCommand(msg);
+  } else if (msg.type === "LAYOUT_WINDOW_CLOSED") {
+    const paneIndex = panes.findIndex((pane) =>
+      pane.windowId === msg.windowId && (msg.tabId == null || pane.tabId === msg.tabId)
+    );
+    if (paneIndex >= 0) {
+      panes[paneIndex] = makeEmptyPane(paneIndex);
+      renderGrid();
+      void (async () => {
+        await notifyActiveLayoutTabs();
+        await syncTileWindows({ forceRefreshWindows: true, raisePaneWindows: true });
+      })();
+    }
   } else if (msg.type === "FLUSH_PENDING_COMMANDS" || msg.type === "CONTROLLER_TAB_READY") {
     flushPendingCommands();
   } else if (msg.type === "GET_LAYOUT_STATE") {
@@ -405,7 +419,7 @@ async function assignTabToPane(paneIndex, tab, { shouldTile = true } = {}) {
   const targetPane = panes[idx];
   const previousTabId = targetPane.tabId;
   const wasSameTab = previousTabId === tab.tabId;
-  const slotWindowId = targetPane.windowId ?? null;
+  const slotWindowId = targetPane.windowId ?? (idx === 0 ? (tab.windowId ?? null) : null);
 
   targetPane.tabId = tab.tabId;
   targetPane.windowId = slotWindowId;
@@ -645,18 +659,12 @@ function bindGlobalEvents() {
   };
 
   document.getElementById("btn-unload-all").onclick = async () => {
-    const removedTabIds = [];
+    const restored = await api.runtime.sendMessage({ type: "RESTORE_LAYOUT" }).catch(() => null);
+    if (!restored?.ok) return;
     panes.forEach((pane, idx) => {
-      if (pane.tabId) {
-        removedTabIds.push(pane.tabId);
-      }
       panes[idx] = makeEmptyPane(idx);
     });
     renderGrid();
-    for (const tabId of removedTabIds) {
-      await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId }).catch(() => {});
-    }
-    await notifyActiveLayoutTabs();
   };
 
   document.getElementById("btn-close-modal").onclick = () => modal.close();

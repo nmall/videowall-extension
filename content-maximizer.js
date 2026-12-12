@@ -370,9 +370,11 @@
         restorePrunedNodes(true);
         applyAudio(desiredMuted, desiredVolume);
         renderHud(findLargestVideo());
+        api.runtime.sendMessage({ type: "PANE_MAXIMIZE_CHANGED", maximized: false }).catch(() => {});
       } else {
         isPaneMaximized = true;
         applyMaximize();
+        api.runtime.sendMessage({ type: "PANE_MAXIMIZE_CHANGED", maximized: true }).catch(() => {});
       }
     });
 
@@ -576,35 +578,40 @@
       return Promise.resolve({ hasVideo: count > 0, videoCount: count });
     }
     if (msg.type === "SET_MAXIMIZED") {
-      if (msg.enabled) {
-        isInActiveLayout = true;
-        isPaneMaximized = true;
-        if (msg.overlay) {
-          const nextMuted = msg.overlay.muted !== undefined ? Boolean(msg.overlay.muted) : true;
-          const nextVol = typeof msg.overlay.volume === "number"
-            ? msg.overlay.volume
-            : (nextMuted ? 0 : 1);
-          overlayConfig = {
-            paneIndex: msg.overlay.paneIndex ?? 0,
-            promoteTargets: Array.isArray(msg.overlay.promoteTargets) ? msg.overlay.promoteTargets : [0, 1, 2],
-            paneCount: msg.overlay.paneCount ?? 6,
-            muted: nextMuted,
-            volume: nextMuted ? 0 : nextVol
-          };
-          desiredMuted = overlayConfig.muted;
-          desiredVolume = overlayConfig.volume;
-        }
+      const active = msg.active !== undefined ? Boolean(msg.active) : Boolean(msg.enabled);
+      if (msg.overlay) {
+        const nextMuted = msg.overlay.muted !== undefined ? Boolean(msg.overlay.muted) : true;
+        const nextVol = typeof msg.overlay.volume === "number"
+          ? msg.overlay.volume
+          : (nextMuted ? 0 : 1);
+        overlayConfig = {
+          paneIndex: msg.overlay.paneIndex ?? 0,
+          promoteTargets: Array.isArray(msg.overlay.promoteTargets) ? msg.overlay.promoteTargets : [0, 1, 2],
+          paneCount: msg.overlay.paneCount ?? 6,
+          muted: nextMuted,
+          volume: nextMuted ? 0 : nextVol
+        };
+        desiredMuted = overlayConfig.muted;
+        desiredVolume = overlayConfig.volume;
+      }
+
+      isInActiveLayout = active;
+      isPaneMaximized = Boolean(msg.enabled);
+      if (active && isPaneMaximized) {
         applyAudio(desiredMuted, desiredVolume);
         applyMaximize();
       } else {
-        isInActiveLayout = false;
-        isPaneMaximized = false;
         if (rafId) {
           cancelAnimationFrame(rafId);
           rafId = null;
         }
-        restorePrunedNodes(false);
-        restoreVideoAudio();
+        restorePrunedNodes(active);
+        if (active) {
+          applyAudio(desiredMuted, desiredVolume);
+          renderHud(findLargestVideo());
+        } else {
+          restoreVideoAudio();
+        }
       }
       return Promise.resolve({ ok: true, maximized: isPaneMaximized });
     }

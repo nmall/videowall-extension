@@ -8,8 +8,10 @@ A Firefox Manifest V3 WebExtension for arranging video tabs in separate browser 
 - Add the active tab from the toolbar popup, choose a pane, or find video tabs in the controller's searchable picker.
 - Add all tabs matching the picker filter.
 - Promote and swap panes without changing the window assigned to each occupied slot.
+- Remove a pane from the layout automatically when its browser window is closed.
 - Control video playback, seeking, mute, and volume from each pane's overlay.
-- Maximize a video within its window, then restore the page when it leaves the layout.
+- Maximize a video within its window, then restore page styles and audio when it leaves the layout.
+- Remember the pre-layout tab order, active tabs, and window bounds for **Unload All** restoration.
 
 ## Install for Development
 
@@ -26,7 +28,9 @@ Temporary add-ons are removed when Firefox restarts. This project has no build s
 2. Select **Open / Focus Layout Tab** to open the controller.
 3. Select a layout and use **Tile Windows** to position the video windows.
 4. Use the pane controls to assign or reload a tab, promote/swap panes, or remove a tab from the layout while keeping its window open.
-5. Use **+ Pane** and **- Pane** to change the number of slots. **Unload All** removes every tab from the layout and restores their pages.
+5. Use **+ Pane** and **- Pane** to change the number of slots. **Unload All** returns tabs to their original windows and positions, restores tab order and active tabs, and restores window bounds/state when available.
+
+When P1 is first assigned, it reuses that tab's source window so ordinary tabs that shared the window remain with P1.
 
 The **Reflow** checkbox is off by default. With it off, pane indices keep their positions; trailing unused preset slots are omitted from the calculated layout. Enable Reflow to arrange only occupied panes into the available layout, including partial rows.
 
@@ -42,6 +46,7 @@ The **Promote Targets** selectors control which pane destinations appear on the 
 
 - Playback and seeking operate on the largest video element found in the page. Seeking is unavailable for live streams or media without a finite duration.
 - Sites with DRM, restrictive frames, or unusual custom players may not expose video controls to the extension.
+- A user's explicit unmaximize choice is preserved through page navigation and later retile operations while the tab remains in the layout.
 - Window placement uses the display metrics of the first active pane. Windows are created at a safe origin and positioned afterward to reduce monitor-edge relocation on Windows.
 - The extension can raise tiled windows during add/remove actions, but Firefox does not provide an always-on-top setting for multiple windows.
 - The controller logs `[VideoWall] placement geometry` in its developer console when a tile pass completes. This includes the target area and requested/actual window bounds.
