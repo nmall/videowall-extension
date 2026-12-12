@@ -9,6 +9,8 @@
   let isInActiveLayout = false;
   let rafId = null;
   let isApplying = false;
+  const prunedStyleSnapshots = new Map();
+  const videoAudioSnapshots = new Map();
 
   let overlayConfig = {
     paneIndex: 0,
@@ -64,6 +66,12 @@
       if (child.hasAttribute(KEEP_ATTR)) {
         pruneNonChainNodes(child);
       } else {
+        if (!prunedStyleSnapshots.has(child)) {
+          prunedStyleSnapshots.set(child, {
+            value: child.style.getPropertyValue("display"),
+            priority: child.style.getPropertyPriority("display")
+          });
+        }
         child.setAttribute(PRUNED_ATTR, "1");
         child.style.setProperty("display", "none", "important");
       }
@@ -72,8 +80,14 @@
 
   function restorePrunedNodes(keepHud = false) {
     document.querySelectorAll(`[${PRUNED_ATTR}]`).forEach((el) => {
+      const previousStyle = prunedStyleSnapshots.get(el);
       el.removeAttribute(PRUNED_ATTR);
-      el.style.removeProperty("display");
+      if (previousStyle?.value) {
+        el.style.setProperty("display", previousStyle.value, previousStyle.priority);
+      } else {
+        el.style.removeProperty("display");
+      }
+      prunedStyleSnapshots.delete(el);
     });
     document.querySelectorAll(`[${KEEP_ATTR}],[${TARGET_ATTR}]`).forEach((el) => {
       el.removeAttribute(KEEP_ATTR);
@@ -366,6 +380,13 @@
     const videos = document.querySelectorAll("video, video#chat-player_html5_api, .vjs-tech");
     for (const v of videos) {
       if (v.tagName !== "VIDEO") continue;
+      if ((isInActiveLayout || isPaneMaximized) && !videoAudioSnapshots.has(v)) {
+        videoAudioSnapshots.set(v, {
+          muted: v.muted,
+          defaultMuted: v.defaultMuted,
+          volume: v.volume
+        });
+      }
       if (isMuted) {
         v.muted = true;
         v.defaultMuted = true;
@@ -379,6 +400,15 @@
         if (v.volume === 0) v.volume = 1;
       }
     }
+  }
+
+  function restoreVideoAudio() {
+    for (const [video, previous] of videoAudioSnapshots) {
+      video.defaultMuted = previous.defaultMuted;
+      video.muted = previous.muted;
+      video.volume = previous.volume;
+    }
+    videoAudioSnapshots.clear();
   }
 
   function applyMaximize() {
@@ -445,6 +475,7 @@
           rafId = null;
         }
         restorePrunedNodes(false);
+        restoreVideoAudio();
       }
       return Promise.resolve({ ok: true, maximized: isPaneMaximized });
     }
