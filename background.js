@@ -43,6 +43,47 @@ async function getCachedNormalWindows(forceRefresh = false) {
   return windowCache.windows.map((w) => ({ ...w }));
 }
 
+
+const SNAPSHOT_STORAGE_KEY = "videowall.restoreSnapshots.v1";
+
+function serializeRestoreState() {
+  return {
+    tabSnapshots: Array.from(layoutTabSnapshots.entries()),
+    windowSnapshots: Array.from(layoutWindowSnapshots.entries()),
+    windowToPane: Array.from(layoutWindowToPane.entries()),
+    activeLayoutTabs: Array.from(activeLayoutTabIds)
+  };
+}
+
+async function persistRestoreState() {
+  if (!api.storage?.local) return;
+  try {
+    await api.storage.local.set({ [SNAPSHOT_STORAGE_KEY]: serializeRestoreState() });
+  } catch (_) {}
+}
+
+async function hydrateRestoreStateIfNeeded() {
+  if (layoutTabSnapshots.size > 0 || layoutWindowSnapshots.size > 0) return;
+  if (!api.storage?.local) return;
+  try {
+    const stored = await api.storage.local.get(SNAPSHOT_STORAGE_KEY);
+    const data = stored?.[SNAPSHOT_STORAGE_KEY];
+    if (!data) return;
+    if (Array.isArray(data.tabSnapshots)) {
+      layoutTabSnapshots = new Map(data.tabSnapshots);
+    }
+    if (Array.isArray(data.windowSnapshots)) {
+      layoutWindowSnapshots = new Map(data.windowSnapshots);
+    }
+    if (Array.isArray(data.windowToPane)) {
+      layoutWindowToPane = new Map(data.windowToPane);
+    }
+    if (Array.isArray(data.activeLayoutTabs)) {
+      activeLayoutTabIds = new Set(data.activeLayoutTabs);
+    }
+  } catch (_) {}
+}
+
 async function captureLayoutSnapshot(tabInfo) {
   if (!tabInfo?.id || layoutTabSnapshots.has(tabInfo.id)) return;
   const winId = tabInfo.windowId;
@@ -78,6 +119,7 @@ async function captureLayoutSnapshot(tabInfo) {
     active: Boolean(tabInfo.active),
     pinned: Boolean(tabInfo.pinned)
   });
+  await persistRestoreState();
 }
 
 async function restoreLayoutState() {
@@ -85,6 +127,7 @@ async function restoreLayoutState() {
     console.error("[VideoWall] recovering tile queue before restore", error);
   }).then(async () => {
     isRestoringLayout = true;
+    await hydrateRestoreStateIfNeeded();
     const tabSnapshots = Array.from(layoutTabSnapshots.entries());
     const paneWindowIds = Array.from(layoutWindowToPane.keys()).filter((id) => id != null);
     const windowIds = new Map();
@@ -228,6 +271,9 @@ async function restoreLayoutState() {
       layoutTabSnapshots.clear();
       layoutWindowSnapshots.clear();
       layoutWindowToPane.clear();
+      if (api.storage?.local) {
+        await api.storage.local.remove(SNAPSHOT_STORAGE_KEY).catch(() => {});
+      }
       activeLayoutTabIds.clear();
       paneMaximizedTabIds.clear();
       activePaneOverlays.clear();
@@ -412,7 +458,7 @@ if (api.windows?.onRemoved) {
     activeLayoutTabIds.delete(pane.tabId);
     paneMaximizedTabIds.delete(pane.tabId);
     activePaneOverlays.delete(pane.tabId);
-    layoutTabSnapshots.delete(pane.tabId);
+    void persistRestoreState();
 
     const message = {
       type: "LAYOUT_WINDOW_CLOSED",
@@ -1197,28 +1243,48 @@ api.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === "TOGGLE_PLAY_PAUSE_ALL") {
     return (async () => {
       const tabIds = Array.isArray(msg.tabIds) ? msg.tabIds.filter(Boolean) : [];
+      const forceAction = msg.action === "pause" || msg.action === "play" ? msg.action : null;
+
       for (const tabId of tabIds) {
         if (api.scripting?.executeScript) {
-          await api.scripting.executeScript({
-            target: { tabId, allFrames: true },
-            func: () => {
-              const videos = Array.from(document.querySelectorAll("video"));
-              if (!videos.length) return;
-              const best = videos.sort((a, b) => ((b.videoWidth || 0) * (b.videoHeight || 0)) - ((a.videoWidth || 0) * (a.videoHeight || 0)))[0];
-              const shouldPause = !best.paused;
-              videos.forEach((v) => {
-                try {
-                  if (shouldPause) v.pause();
-                  else {
-                    const p = v.play();
-                    if (p && typeof p.catch === "function") p.catch(() => {});
-                  }
-                } catch (_) {}
-              });
-            }
-          }).catch(() => {});
+          try {
+            await api.scripting.executeScript({
+              target: { tabId, allFrames: true },
+              func: (explicitAction) => {
+                const videos = Array.from(
+                  document.querySelectorAll("video, video#chat-player_html5_api, .vjs-tech")
+                ).filter((el) => el.tagName === "VIDEO");
+                if (!videos.length) return false;
+                const sorted = videos.slice().sort(
+                  (a, b) => ((b.videoWidth || 0) * (b.videoHeight || 0)) - ((a.videoWidth || 0) * (a.videoHeight || 0))
+                );
+                const anchor = sorted[0] || videos[0];
+                const shouldPause = explicitAction
+                  ? (explicitAction === "pause")
+                  : !anchor.paused;
+
+                videos.forEach((v) => {
+                  try {
+                    if (shouldPause) {
+                      v.dataset.vwUserPaused = "1";
+                      v.pause();
+                    } else {
+                      delete v.dataset.vwUserPaused;
+                      const p = v.play();
+                      if (p && typeof p.catch === "function") p.catch(() => {});
+                    }
+                  } catch (_) {}
+                });
+                return true;
+              },
+              args: [forceAction]
+            });
+          } catch (_) {}
         }
-        await api.tabs.sendMessage(tabId, { type: "TOGGLE_PLAY_PAUSE" }).catch(() => {});
+        await api.tabs.sendMessage(tabId, {
+          type: "TOGGLE_PLAY_PAUSE",
+          action: forceAction
+        }).catch(() => {});
       }
       return { ok: true };
     })();
@@ -1266,6 +1332,31 @@ api.runtime.onMessage.addListener((msg, sender) => {
     invalidateCaches();
     api.tabs.reload(msg.tabId).catch(() => {});
     return false;
+  }
+
+  if (msg.type === "SET_TAB_MAXIMIZED" && msg.tabId) {
+    return (async () => {
+      const enabled = Boolean(msg.enabled);
+      if (enabled) {
+        paneMaximizedTabIds.add(msg.tabId);
+      } else {
+        paneMaximizedTabIds.delete(msg.tabId);
+      }
+      await ensureContentScript(msg.tabId, true);
+      const payload = {
+        type: "SET_MAXIMIZED",
+        active: true,
+        enabled,
+        overlay: msg.overlay
+      };
+      await api.tabs.sendMessage(msg.tabId, payload).catch(() => {});
+      if (enabled) {
+        setTimeout(() => {
+          api.tabs.sendMessage(msg.tabId, payload).catch(() => {});
+        }, 350);
+      }
+      return { ok: true, maximized: enabled };
+    })();
   }
 
   if (msg.type === "SET_MAXIMIZE_ALL") {

@@ -8,8 +8,62 @@ const controllerWindowId = params.get("controllerWindowId")
 const FILTER_STORAGE_KEY = "videowall.tabPickerFilter";
 
 let myTabId = null;
+
+let soloPaneIndex = null;
+let preSoloMuteSnapshot = null;
+
+async function toggleSoloPane(targetIndex) {
+  if (targetIndex < 0 || targetIndex >= panes.length) return;
+  const targetPane = panes[targetIndex];
+  if (!targetPane?.tabId) return;
+
+  if (soloPaneIndex === targetIndex) {
+    // Turn Solo OFF: restore prior mute/volume state for each pane
+    if (Array.isArray(preSoloMuteSnapshot)) {
+      preSoloMuteSnapshot.forEach((snap, idx) => {
+        if (!panes[idx]) return;
+        panes[idx].muted = Boolean(snap.muted);
+        panes[idx].volume = snap.muted ? 0 : (typeof snap.volume === "number" && snap.volume > 0 ? snap.volume : 1);
+      });
+    }
+    soloPaneIndex = null;
+    preSoloMuteSnapshot = null;
+  } else {
+    // Turn Solo ON (capture prior mute states first if not already in solo)
+    if (!Array.isArray(preSoloMuteSnapshot)) {
+      preSoloMuteSnapshot = panes.map((p) => ({
+        muted: Boolean(p.muted),
+        volume: typeof p.volume === "number" ? p.volume : (p.muted ? 0 : 1)
+      }));
+    }
+    soloPaneIndex = targetIndex;
+    panes.forEach((p, idx) => {
+      if (idx === targetIndex) {
+        p.muted = false;
+        p.volume = typeof p.volume === "number" && p.volume > 0 ? p.volume : 1;
+      } else {
+        p.muted = true;
+        p.volume = 0;
+      }
+    });
+  }
+
+  renderGrid();
+  await Promise.all(
+    panes.map((p) => {
+      if (!p.tabId) return Promise.resolve();
+      return api.runtime.sendMessage({
+        type: "SET_TAB_MUTE",
+        tabId: p.tabId,
+        muted: Boolean(p.muted)
+      }).catch(() => {});
+    })
+  );
+  await notifyActiveLayoutTabs();
+}
+
 function makeEmptyPane(id, tier = "tertiary") {
-  return { id, tier, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 };
+  return { id, tier, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0, maximized: false, paused: false };
 }
 
 function getDefaultTiersForLayout(layout, count = 6) {
@@ -796,6 +850,84 @@ function renderGrid() {
     pickBtn.title = "Assign Video Tab";
     pickBtn.onclick = () => openTabPicker(index);
 
+    const mutePaneBtn = document.createElement("button");
+    mutePaneBtn.textContent = pane.muted ? "🔇" : "🔊";
+    mutePaneBtn.title = pane.muted ? "Unmute Pane Audio" : "Mute Pane Audio";
+    mutePaneBtn.disabled = !pane.tabId;
+    mutePaneBtn.onclick = async () => {
+      if (!pane.tabId) return;
+      const nextMuted = !pane.muted;
+      pane.muted = nextMuted;
+      if (!nextMuted && (!pane.volume || pane.volume <= 0)) {
+        pane.volume = 1;
+      }
+      if (nextMuted) {
+        pane.volume = 0;
+      }
+      mutePaneBtn.textContent = pane.muted ? "🔇" : "🔊";
+      mutePaneBtn.title = pane.muted ? "Unmute Pane Audio" : "Mute Pane Audio";
+      await api.runtime.sendMessage({
+        type: "SET_TAB_MUTE",
+        tabId: pane.tabId,
+        muted: nextMuted
+      }).catch(() => {});
+      renderGrid();
+    };
+
+    const soloPaneBtn = document.createElement("button");
+    const isSoloed = soloPaneIndex === index;
+    soloPaneBtn.textContent = isSoloed ? "🎧 Solo On" : "🎧 Solo";
+    soloPaneBtn.title = isSoloed
+      ? "Exit Solo (Restore Previous Mute States)"
+      : "Solo This Pane (Unmute This, Mute Others)";
+    soloPaneBtn.disabled = !pane.tabId;
+    if (isSoloed) {
+      soloPaneBtn.style.borderColor = "#38bdf8";
+      soloPaneBtn.style.background = "rgba(56, 189, 248, 0.22)";
+    }
+    soloPaneBtn.onclick = () => toggleSoloPane(index);
+
+    const playPauseBtn = document.createElement("button");
+    playPauseBtn.textContent = pane.paused ? "▶" : "⏸";
+    playPauseBtn.title = pane.paused ? "Play Pane Video" : "Pause Pane Video";
+    playPauseBtn.disabled = !pane.tabId;
+    playPauseBtn.onclick = () => {
+      if (!pane.tabId) return;
+      const action = pane.paused ? "play" : "pause";
+      pane.paused = !pane.paused;
+      playPauseBtn.textContent = pane.paused ? "▶" : "⏸";
+      playPauseBtn.title = pane.paused ? "Play Pane Video" : "Pause Pane Video";
+      api.runtime.sendMessage({
+        type: "TOGGLE_PLAY_PAUSE_ALL",
+        tabIds: [pane.tabId],
+        action
+      }).catch(() => {});
+    };
+
+    const maxPaneBtn = document.createElement("button");
+    maxPaneBtn.textContent = pane.maximized ? "🗗" : "⛶";
+    maxPaneBtn.title = pane.maximized ? "Unmaximize Pane" : "Maximize Pane";
+    maxPaneBtn.disabled = !pane.tabId;
+    maxPaneBtn.onclick = async () => {
+      if (!pane.tabId) return;
+      const nextMax = !pane.maximized;
+      pane.maximized = nextMax;
+      maxPaneBtn.textContent = nextMax ? "🗗" : "⛶";
+      maxPaneBtn.title = nextMax ? "Unmaximize Pane" : "Maximize Pane";
+      await api.runtime.sendMessage({
+        type: "SET_TAB_MAXIMIZED",
+        tabId: pane.tabId,
+        enabled: nextMax,
+        overlay: {
+          paneIndex: index,
+          promoteTargets,
+          paneCount: panes.length,
+          muted: Boolean(pane.muted),
+          volume: typeof pane.volume === "number" ? pane.volume : (pane.muted ? 0 : 1)
+        }
+      }).catch(() => {});
+    };
+
     const reloadBtn = document.createElement("button");
     reloadBtn.textContent = "🔄";
     reloadBtn.title = "Reload Video Tab";
@@ -826,7 +958,7 @@ function renderGrid() {
     deletePaneBtn.disabled = panes.length <= 1;
     deletePaneBtn.onclick = () => removePaneAtIndex(index);
 
-    actions.append(pickBtn, reloadBtn, removeFromLayoutBtn, deletePaneBtn);
+    actions.append(pickBtn, mutePaneBtn, soloPaneBtn, reloadBtn, removeFromLayoutBtn, deletePaneBtn);
     header.append(badge, actions);
     paneEl.appendChild(header);
 
@@ -1386,6 +1518,10 @@ function bindGlobalEvents() {
   let allMaximizedState = false;
   document.getElementById("btn-toggle-maximize-all")?.addEventListener("click", async () => {
     allMaximizedState = !allMaximizedState;
+    panes.forEach((p) => {
+      if (p.tabId) p.maximized = allMaximizedState;
+    });
+    renderGrid();
     const btn = document.getElementById("btn-toggle-maximize-all");
     if (btn) {
       btn.textContent = allMaximizedState ? "🗗 Unmax All" : "⛶ Max All";
@@ -1476,9 +1612,21 @@ function bindGlobalEvents() {
   });
 
   document.getElementById("btn-play-pause-all")?.addEventListener("click", () => {
-    const tabIds = panes.map((p) => p.tabId).filter(Boolean);
+    const activePanes = panes.filter((p) => Boolean(p.tabId));
+    const tabIds = activePanes.map((p) => p.tabId);
     if (!tabIds.length) return;
-    api.runtime.sendMessage({ type: "TOGGLE_PLAY_PAUSE_ALL", tabIds }).catch(() => {});
+    const anyPlaying = activePanes.some((p) => !p.paused);
+    const action = anyPlaying ? "pause" : "play";
+    const nextPaused = action === "pause";
+    activePanes.forEach((p) => {
+      p.paused = nextPaused;
+    });
+    const btn = document.getElementById("btn-play-pause-all");
+    if (btn) {
+      btn.textContent = nextPaused ? "▶ Play All" : "⏸ Pause All";
+    }
+    renderGrid();
+    api.runtime.sendMessage({ type: "TOGGLE_PLAY_PAUSE_ALL", tabIds, action }).catch(() => {});
   });
 
   const muteNonPrimaryEl = document.getElementById("mute-except-primary-toggle");

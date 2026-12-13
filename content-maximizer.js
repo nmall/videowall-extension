@@ -95,6 +95,7 @@
   }
 
   function restorePrunedNodes(keepHud = false) {
+    lastMaximizedVideoEl = null;
     document.querySelectorAll(`[${PRUNED_ATTR}]`).forEach((el) => {
       const previousStyle = prunedStyleSnapshots.get(el);
       el.removeAttribute(PRUNED_ATTR);
@@ -160,16 +161,20 @@
         border: 1px solid rgba(255, 255, 255, 0.2) !important;
         border-radius: 6px !important;
         z-index: 2147483647 !important;
-        opacity: 0 !important;
-        transition: opacity 0.14s ease !important;
-        pointer-events: auto !important;
+        opacity: 0;
+        transition: opacity 0.2s ease !important;
+        pointer-events: none;
         font-family: system-ui, sans-serif !important;
       }
 
-      html:hover #${HUD_ID},
-      #${HUD_ID}:hover,
-      #${HUD_ID}:focus-within {
-        opacity: 1 !important;
+      #${HUD_ID}.vw-hud-visible {
+        opacity: 1;
+        pointer-events: auto;
+      }
+
+      #${HUD_ID}.vw-hud-hidden {
+        opacity: 0 !important;
+        pointer-events: none !important;
       }
 
       .vw-row {
@@ -328,15 +333,19 @@
     const hud = document.getElementById(HUD_ID);
     if (!hud) return;
     if (visible) {
-      hud.style.opacity = "1";
-      hud.style.pointerEvents = "auto";
+      hud.classList.remove("vw-hud-hidden");
+      hud.classList.add("vw-hud-visible");
+      hud.style.setProperty("opacity", "1", "important");
+      hud.style.setProperty("pointer-events", "auto", "important");
     } else {
-      hud.style.opacity = "0";
-      hud.style.pointerEvents = "none";
+      hud.classList.remove("vw-hud-visible");
+      hud.classList.add("vw-hud-hidden");
+      hud.style.setProperty("opacity", "0", "important");
+      hud.style.setProperty("pointer-events", "none", "important");
     }
   }
 
-  function scheduleHudAutoHide() {
+  function scheduleHudAutoHide(delayMs = 1500) {
     if (hudHideTimer) {
       clearTimeout(hudHideTimer);
       hudHideTimer = null;
@@ -345,7 +354,7 @@
     hudHideTimer = setTimeout(() => {
       hudHideTimer = null;
       setHudVisible(false);
-    }, 2000);
+    }, delayMs);
   }
 
   function renderHud(videoEl) {
@@ -586,17 +595,15 @@
   }
 
   
+  let lastMaximizedVideoEl = null;
+
   function recoverBlackVideoFrame(videoEl) {
     if (!videoEl) return;
     try {
-      const wasPaused = videoEl.paused;
-      videoEl.style.transform = "translateZ(0)";
-      requestAnimationFrame(() => {
-        videoEl.style.transform = "";
-        if (!wasPaused && videoEl.readyState >= 2) {
-          videoEl.play().catch(() => {});
-        }
-      });
+      if (!videoEl.paused && videoEl.readyState >= 2) {
+        const p = videoEl.play();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      }
     } catch (_) {}
   }
 
@@ -608,11 +615,20 @@
       const videoEl = findLargestVideo();
       injectMaximizedStyle();
       if (videoEl) {
-        markChain(videoEl);
-        pruneNonChainNodes(document.body);
+        const videoChanged =
+          videoEl !== lastMaximizedVideoEl ||
+          !videoEl.isConnected ||
+          !videoEl.hasAttribute(TARGET_ATTR);
+        if (videoChanged) {
+          markChain(videoEl);
+          pruneNonChainNodes(document.body);
+          lastMaximizedVideoEl = videoEl;
+        }
         videoEl.classList.add("vw-max-video");
         recoverBlackVideoFrame(videoEl);
         applyAudio(desiredMuted, desiredVolume);
+      } else {
+        lastMaximizedVideoEl = null;
       }
       renderHud(videoEl);
     } finally {
@@ -659,6 +675,12 @@
       if (active && isPaneMaximized) {
         applyAudio(desiredMuted, desiredVolume);
         applyMaximize();
+        setTimeout(() => {
+          if (isInActiveLayout && isPaneMaximized) applyMaximize();
+        }, 250);
+        setTimeout(() => {
+          if (isInActiveLayout && isPaneMaximized) applyMaximize();
+        }, 700);
       } else {
         if (rafId) {
           cancelAnimationFrame(rafId);
@@ -699,18 +721,26 @@
   });
 
   if (document.body) {
+    let moTimer = null;
     new MutationObserver((mutations) => {
       if ((!isPaneMaximized && !isInActiveLayout) || isApplying) return;
+      let relevant = false;
       for (const m of mutations) {
         if (m.target?.id === HUD_ID || m.target?.closest?.(`#${HUD_ID}`)) continue;
-        applyAudio(desiredMuted, desiredVolume);
-        if (isPaneMaximized) {
-          scheduleMaximize();
-        } else {
-          renderHud(findLargestVideo());
-        }
+        relevant = true;
         break;
       }
+      if (!relevant) return;
+      applyAudio(desiredMuted, desiredVolume);
+      if (moTimer) clearTimeout(moTimer);
+      moTimer = setTimeout(() => {
+        moTimer = null;
+        if (isPaneMaximized) {
+          scheduleMaximize();
+        } else if (isInActiveLayout) {
+          renderHud(findLargestVideo());
+        }
+      }, 200);
     }).observe(document.body, { childList: true, subtree: true });
   }
 })();

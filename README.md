@@ -50,6 +50,7 @@ The **Promote Targets** selectors control which pane destinations appear on the 
 - Window placement uses the display metrics of the first active pane. Windows are created at a safe origin and positioned afterward to reduce monitor-edge relocation on Windows.
 - The extension can raise tiled windows during add/remove actions, but Firefox does not provide an always-on-top setting for multiple windows.
 - The controller logs `[VideoWall] placement geometry` in its developer console when a tile pass completes. This includes the target area and requested/actual window bounds.
+- Known issue: the black video frame bug is still happening intermittently (e.g., when maximizing or updating video panes).
 
 ## Validation
 
