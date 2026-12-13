@@ -360,7 +360,7 @@ async function notifyActiveLayoutTabs() {
   }).catch(() => {});
 }
 
-async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefreshWindows = false, raisePaneWindows = false } = {}) {
+async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefreshWindows = false, raisePaneWindows = false, reflowOverride = null } = {}) {
   const slots = panes.map((p, paneIndex) => ({
     paneIndex,
     tier: p.tier,
@@ -380,7 +380,7 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
     controllerWindowId,
     devicePixelRatio: window.devicePixelRatio,
     layout: layoutSelect.value,
-    reflow: Boolean(reflowToggle?.checked),
+    reflow: reflowOverride !== null ? Boolean(reflowOverride) : Boolean(reflowToggle?.checked),
     totalPanes: panes.length,
     slots,
     focusTabId,
@@ -446,6 +446,36 @@ function lcm(a, b) {
   return Math.max(1, Math.round((a * b) / gcd(a, b)));
 }
 
+function gcd(a, b) {
+  let x = Math.max(1, Math.abs(Math.round(a)));
+  let y = Math.max(1, Math.abs(Math.round(b)));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function lcm(a, b) {
+  return Math.max(1, Math.round((a * b) / gcd(a, b)));
+}
+
+function gcd(a, b) {
+  let x = Math.max(1, Math.abs(Math.round(a)));
+  let y = Math.max(1, Math.abs(Math.round(b)));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function lcm(a, b) {
+  return Math.max(1, Math.round((a * b) / gcd(a, b)));
+}
+
 function renderGrid() {
   gridContainer.innerHTML = "";
 
@@ -461,19 +491,18 @@ function renderGrid() {
     const hasSec = counts.secondary > 0;
     const hasTert = counts.tertiary > 0;
 
-    // 1 vertical column per active tier: Hero | Secondary (vertically stacked) | Tertiary (vertically stacked)
-    const secWeight = Math.min(2.1, Math.max(1.25, 1.25 + Math.max(0, counts.secondary - 2) * 0.18));
+    // Strictly left-to-right: Hero (biggest) -> Secondary (medium) -> Tertiary (smallest)
     const colsSpec = [
-      ...(hasHero ? ["2.6fr"] : []),
-      ...(hasSec ? [`${secWeight.toFixed(2)}fr`] : []),
-      ...(hasTert ? ["1fr"] : [])
-    ].join(" ");
+      ...(hasHero ? ["3.2fr"] : []),
+      ...(hasSec ? ["1.8fr"] : []),
+      ...(hasTert ? ["1.4fr"] : [])
+    ].join(" ") || "1fr";
 
     totalRowUnits = [counts.hero, counts.secondary, counts.tertiary]
       .filter((n) => n > 0)
       .reduce((acc, n) => lcm(acc, n), 1);
 
-    gridContainer.style.gridTemplateColumns = colsSpec || "1fr";
+    gridContainer.style.gridTemplateColumns = colsSpec;
     gridContainer.style.gridTemplateRows = `repeat(${totalRowUnits}, 1fr)`;
   } else {
     gridContainer.style.gridTemplateColumns = "";
@@ -492,8 +521,8 @@ function renderGrid() {
 
     if (isHeroStack) {
       const heroCol = counts.hero > 0 ? 1 : 0;
-      const secCol = counts.secondary > 0 ? heroCol + 1 : 0;
-      const tertCol = counts.tertiary > 0 ? (secCol || heroCol) + 1 : 0;
+      const secCol = counts.secondary > 0 ? (heroCol || 0) + 1 : 0;
+      const tertCol = counts.tertiary > 0 ? (secCol || heroCol || 0) + 1 : 0;
 
       if (pane.tier === "hero") {
         const heroCount = Math.max(1, counts.hero);
@@ -512,7 +541,6 @@ function renderGrid() {
         paneEl.style.gridColumn = `${tertCol}`;
         paneEl.style.gridRow = `${startRow} / ${endRow}`;
       } else {
-        // Secondary panes: strictly stacked vertically in their single column
         const secCount = Math.max(1, counts.secondary);
         const span = Math.max(1, Math.floor(totalRowUnits / secCount));
         const startRow = secSeen * span + 1;
@@ -871,7 +899,7 @@ function bindGlobalEvents() {
       if (removed?.tabId) {
         await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: removed.tabId }).catch(() => {});
       }
-      await syncTileWindows();
+      await syncTileWindows({ reflowOverride: true, raisePaneWindows: true });
     }
   };
 
@@ -893,6 +921,7 @@ function bindGlobalEvents() {
       panes[idx] = makeEmptyPane(idx, pane.tier);
     });
     renderGrid();
+    await notifyActiveLayoutTabs();
   };
 
   document.getElementById("btn-close-modal").onclick = () => modal.close();

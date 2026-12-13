@@ -35,7 +35,7 @@ async function getCachedNormalWindows(forceRefresh = false) {
   if (!forceRefresh && Array.isArray(windowCache.windows) && now - windowCache.fetchedAt < WINDOW_CACHE_TTL_MS) {
     return windowCache.windows.map((w) => ({ ...w }));
   }
-  const wins = await api.windows.getAll({ windowTypes: ["normal"] }).catch(() => []);
+  const wins = await api.windows.getAll({ windowTypes: ["normal", "popup"] }).catch(() => []);
   windowCache = {
     windows: Array.isArray(wins) ? wins : [],
     fetchedAt: now
@@ -54,6 +54,7 @@ async function captureLayoutSnapshot(tabInfo) {
     ]);
     if (winInfo) {
       windowSnapshot = {
+        type: winInfo.type || "normal",
         left: winInfo.left,
         top: winInfo.top,
         width: winInfo.width,
@@ -85,8 +86,13 @@ async function restoreLayoutState() {
   }).then(async () => {
     isRestoringLayout = true;
     const tabSnapshots = Array.from(layoutTabSnapshots.entries());
+    const paneWindowIds = Array.from(layoutWindowToPane.keys()).filter((id) => id != null);
     const windowIds = new Map();
     const temporaryTabIds = [];
+
+    for (const winId of paneWindowIds) {
+      windowsClosingDuringTile.add(winId);
+    }
 
     try {
       await Promise.all(tabSnapshots.map(([tabId]) => setTabMaximizedState(tabId, false)));
@@ -105,15 +111,19 @@ async function restoreLayoutState() {
             break;
           }
         }
-        if (seedTabId == null || !await api.tabs.get(seedTabId).catch(() => null)) continue;
-        const created = await api.windows.create({
+        if (seedTabId == null || !(await api.tabs.get(seedTabId).catch(() => null))) continue;
+        const createOpts = {
           tabId: seedTabId,
           left: 0,
           top: 0,
           width: snapshot.width || 800,
           height: snapshot.height || 600,
           focused: false
-        }).catch(() => null);
+        };
+        if (snapshot.type === "popup") {
+          createOpts.type = "popup";
+        }
+        const created = await api.windows.create(createOpts).catch(() => null);
         if (created?.id != null) {
           windowIds.set(originalWindowId, created.id);
         }
@@ -128,6 +138,7 @@ async function restoreLayoutState() {
         }
         if (targetWindowId != null) currentWindowIds.add(targetWindowId);
       }
+
       const temporaryTabs = await Promise.all(Array.from(currentWindowIds, (windowId) => api.tabs.create({
         windowId,
         url: "about:blank",
@@ -184,7 +195,7 @@ async function restoreLayoutState() {
 
       for (const snapshot of layoutWindowSnapshots.values()) {
         const activeTab = (snapshot.tabs || []).find((tab) => tab.active);
-        if (activeTab && await api.tabs.get(activeTab.id).catch(() => null)) {
+        if (activeTab && (await api.tabs.get(activeTab.id).catch(() => null))) {
           await api.tabs.update(activeTab.id, { active: true }).catch(() => {});
         }
       }
@@ -194,9 +205,25 @@ async function restoreLayoutState() {
           await api.windows.update(targetWindowId, { focused: true }).catch(() => {});
         }
       }
+
+      // Close any leftover popup/pane windows that are not original restored windows
+      const restoredTargetSet = new Set(windowIds.values());
+      for (const winId of paneWindowIds) {
+        if (restoredTargetSet.has(winId)) continue;
+        const winInfo = await api.windows.get(winId).catch(() => null);
+        if (winInfo) {
+          const remainingTabs = await api.tabs.query({ windowId: winId }).catch(() => []);
+          if (remainingTabs.length === 0 || winInfo.type === "popup") {
+            await api.windows.remove(winId).catch(() => {});
+          }
+        }
+      }
     } finally {
       if (temporaryTabIds.length > 0) {
         await Promise.all(temporaryTabIds.map((tabId) => api.tabs.remove(tabId).catch(() => {})));
+      }
+      for (const winId of paneWindowIds) {
+        windowsClosingDuringTile.delete(winId);
       }
       layoutTabSnapshots.clear();
       layoutWindowSnapshots.clear();
@@ -523,85 +550,93 @@ function scoreRectsFor16x9(rects, area, options = {}) {
   const coverage = totalVideoArea / totalArea;
   const skinnyPenalty = worstStretch > 1.65 ? (worstStretch - 1.65) * 0.45 : 0;
   const avgSecStretch = secCount > 0 ? secStretchSum / secCount : 1;
-  // Prioritize keeping vertically-stacked secondary windows close to 16:9
   const secAspectBonus = options.prioritizeSecondary ? -Math.max(0, avgSecStretch - 1) * 0.25 : 0;
   return coverage - skinnyPenalty + secAspectBonus;
 }
 
-function buildHeroStackRects(slots, leftBase, topBase, w, h, area, heroShare) {
+function buildHeroStackRects(slots, leftBase, topBase, w, h, area, heroShare = 0.50) {
   const heroSlots = slots.filter((s) => s.tier === "hero");
+  const secSlots = slots.filter((s) => s.tier === "secondary");
   const tertSlots = slots.filter((s) => s.tier === "tertiary");
-  const secSlots = slots.filter((s) => s.tier !== "hero" && s.tier !== "tertiary");
 
-  const heroCount = Math.max(1, heroSlots.length);
+  const heroCount = heroSlots.length;
   const secCount = secSlots.length;
   const tertCount = tertSlots.length;
-
-  const hasSec = secCount > 0;
-  const hasTert = tertCount > 0;
-  const sideColsActive = (hasSec ? 1 : 0) + (hasTert ? 1 : 0);
-
-  // Reserve enough side width so vertically-stacked secondary (and tertiary) windows keep healthy 16:9 width
-  const minSecW = hasSec ? Math.min(Math.floor(w * 0.42), Math.max(220, Math.round((h / Math.max(2, secCount)) * (16 / 9) * 0.72))) : 0;
-  const minTertW = hasTert ? Math.min(Math.floor(w * 0.30), Math.max(170, Math.round((h / Math.max(3, tertCount)) * (16 / 9) * 0.65))) : 0;
-  const minSideW = sideColsActive === 0 ? 0 : (minSecW + minTertW);
-
-  const heroTotalW = sideColsActive === 0
-    ? w
-    : Math.max(260, Math.min(w - minSideW, Math.round(w * heroShare)));
-  const remW = Math.max(0, w - heroTotalW);
-
-  let secTotalW = 0;
-  let tertTotalW = 0;
-  if (hasSec && hasTert) {
-    // Weight secondary width higher than tertiary so secondary windows stay wide & close to 16:9
-    const idealSecShare = Math.min(0.68, Math.max(0.54, 0.56 + Math.max(0, secCount - 2) * 0.03));
-    secTotalW = Math.max(160, Math.round(remW * idealSecShare));
-    tertTotalW = Math.max(140, remW - secTotalW);
-  } else if (hasSec) {
-    secTotalW = remW;
-  } else if (hasTert) {
-    tertTotalW = remW;
-  }
-
   const rectBySlot = new Map();
 
-  // Hero column: stack vertically so hero width never gets halved horizontally
-  const singleHeroH = Math.floor(h / heroCount);
-  heroSlots.forEach((slot, i) => {
-    const y = topBase + i * singleHeroH;
-    const height = i === heroCount - 1 ? h - i * singleHeroH : singleHeroH;
-    rectBySlot.set(slot, { left: leftBase, top: y, width: heroTotalW, height, _tier: "hero" });
-  });
+  // Strictly left-to-right column order: Hero (largest) | Secondary (medium, stacked top->bottom) | Tertiary (smallest, stacked top->bottom)
+  const hasHero = heroCount > 0;
+  const hasSec = secCount > 0;
+  const hasTert = tertCount > 0;
 
-  // Secondary column: ALWAYS strictly vertically stacked in 1 column (never split horizontally)
-  if (hasSec && secTotalW > 0) {
-    const rowH = Math.floor(h / secCount);
-    secSlots.forEach((slot, i) => {
-      const y = topBase + i * rowH;
-      const height = i === secCount - 1 ? h - i * rowH : rowH;
+  let heroTotalW = 0;
+  let secTotalW = 0;
+  let tertTotalW = 0;
+
+  if (hasHero && hasSec && hasTert) {
+    // 1,2,3 default: Hero ~50% width, Secondary ~28% width, Tertiary ~22% width (strictly decreasing left-to-right)
+    const clampedHeroShare = Math.min(0.56, Math.max(0.44, heroShare));
+    heroTotalW = Math.max(280, Math.min(w - 360, Math.round(w * clampedHeroShare)));
+    const remW = Math.max(0, w - heroTotalW);
+    secTotalW = Math.max(180, Math.round(remW * 0.56));
+    tertTotalW = Math.max(140, remW - secTotalW);
+  } else if (hasHero && hasSec) {
+    const clampedHeroShare = Math.min(0.68, Math.max(0.52, heroShare + 0.08));
+    heroTotalW = Math.max(280, Math.min(w - 200, Math.round(w * clampedHeroShare)));
+    secTotalW = Math.max(0, w - heroTotalW);
+  } else if (hasHero && hasTert) {
+    const clampedHeroShare = Math.min(0.72, Math.max(0.58, heroShare + 0.12));
+    heroTotalW = Math.max(280, Math.min(w - 160, Math.round(w * clampedHeroShare)));
+    tertTotalW = Math.max(0, w - heroTotalW);
+  } else if (hasHero) {
+    heroTotalW = w;
+  } else if (hasSec && hasTert) {
+    secTotalW = Math.max(200, Math.round(w * 0.56));
+    tertTotalW = Math.max(0, w - secTotalW);
+  } else if (hasSec) {
+    secTotalW = w;
+  } else if (hasTert) {
+    tertTotalW = w;
+  }
+
+  let curX = leftBase;
+
+  if (hasHero && heroTotalW > 0) {
+    const heroH = Math.floor(h / heroCount);
+    heroSlots.forEach((slot, i) => {
       rectBySlot.set(slot, {
-        left: leftBase + heroTotalW,
-        top: y,
+        left: curX,
+        top: topBase + i * heroH,
+        width: heroTotalW,
+        height: i === heroCount - 1 ? h - i * heroH : heroH,
+        _tier: "hero"
+      });
+    });
+    curX += heroTotalW;
+  }
+
+  if (hasSec && secTotalW > 0) {
+    const secH = Math.floor(h / secCount);
+    secSlots.forEach((slot, i) => {
+      rectBySlot.set(slot, {
+        left: curX,
+        top: topBase + i * secH,
         width: secTotalW,
-        height,
+        height: i === secCount - 1 ? h - i * secH : secH,
         _tier: "secondary"
       });
     });
+    curX += secTotalW;
   }
 
-  // Tertiary column: ALWAYS strictly vertically stacked in 1 column
   if (hasTert && tertTotalW > 0) {
-    const tertStartX = leftBase + heroTotalW + secTotalW;
-    const rowH = Math.floor(h / tertCount);
+    const tertH = Math.floor(h / tertCount);
     tertSlots.forEach((slot, i) => {
-      const y = topBase + i * rowH;
-      const height = i === tertCount - 1 ? h - i * rowH : rowH;
       rectBySlot.set(slot, {
-        left: tertStartX,
-        top: y,
+        left: curX,
+        top: topBase + i * tertH,
         width: tertTotalW,
-        height,
+        height: i === tertCount - 1 ? h - i * tertH : tertH,
         _tier: "tertiary"
       });
     });
@@ -639,7 +674,6 @@ function computeSlotRects(countOrSlots, layout, area, options = {}) {
   let rawRects = [];
 
   if (layout === "hero-stack") {
-    // Search hero width share across 38%..62% to maximize 16:9 area while keeping stacked secondary windows wide
     const candidateShares = [0.38, 0.42, 0.46, 0.50, 0.54, 0.58, 0.62];
     let bestRects = null;
     let bestScore = -Infinity;
@@ -669,7 +703,6 @@ function computeSlotRects(countOrSlots, layout, area, options = {}) {
       { left: leftBase, top: topBase + ch, width: w, height: h - ch }
     ];
   } else if (layout === "hero-left" && count >= 2) {
-    // Secondary panes are always vertically stacked in a single column on the right
     const sideCount = count - 1;
     const idealSideW = Math.min(Math.floor(w * 0.52), Math.max(Math.floor(w * 0.35), Math.round((h / sideCount) * (16 / 9) * 0.72)));
     const mainW = Math.max(280, w - idealSideW);
@@ -781,6 +814,7 @@ async function moveTabToWindowSlot(tabId, existingWindowId, rect, allWins, known
   if (winId == null || !winObj) {
     const created = await api.windows.create({
       tabId,
+      type: "popup",
       left: 0,
       top: 0,
       width: rect.width,
@@ -884,11 +918,7 @@ function runTilePanesSerialized(msg) {
           width: screen?.availWidth || 1280,
           height: screen?.availHeight || 800
         };
-    const activeSpan = activeSlots.reduce((span, slot, index) => {
-      const paneIndex = typeof slot.paneIndex === "number" ? slot.paneIndex : index;
-      return Math.max(span, paneIndex + 1);
-    }, 0);
-    const layoutPaneCount = reflow ? activeSlots.length : Math.max(activeSpan, 1);
+    const layoutPaneCount = reflow ? Math.max(activeSlots.length, 1) : totalPanes;
 
     const allGridSlots = msg.slots.slice(0, layoutPaneCount);
     const fullRects = computeSlotRects(allGridSlots, layout, area, { reflow });
