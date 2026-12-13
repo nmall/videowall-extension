@@ -60,7 +60,6 @@ async function captureLayoutSnapshot(tabInfo) {
         width: winInfo.width,
         height: winInfo.height,
         state: winInfo.state,
-        type: winInfo.type,
         focused: winInfo.focused,
         tabs: windowTabs.map((tab) => ({
           id: tab.id,
@@ -115,7 +114,6 @@ async function restoreLayoutState() {
         if (seedTabId == null || !(await api.tabs.get(seedTabId).catch(() => null))) continue;
         const createOpts = {
           tabId: seedTabId,
-          type: snapshot.type || "normal",
           left: 0,
           top: 0,
           width: snapshot.width || 800,
@@ -870,6 +868,67 @@ async function moveTabToWindowSlot(tabId, existingWindowId, rect, allWins, known
   return winId;
 }
 
+
+function applyCustomColumnBoundaries(rects, slots, area, boundaries) {
+  if (!Array.isArray(rects) || rects.length <= 1) return rects;
+  const colRatios = boundaries.colRatios;
+  const rowSplits = boundaries.rowSplits || {};
+  const leftBase = area.left ?? 0;
+  const topBase = area.top ?? 0;
+  const w = Math.max(640, area.width ?? 1280);
+  const h = Math.max(480, area.height ?? 800);
+
+  // Map tiers to column indices in order: hero -> secondary -> tertiary
+  const activeTiers = ["hero", "secondary", "tertiary"].filter((t) => slots.some((s) => s.tier === t));
+  if (activeTiers.length !== colRatios.length) return rects;
+
+  const colEdges = [leftBase];
+  let acc = 0;
+  for (let i = 0; i < colRatios.length; i++) {
+    acc += colRatios[i];
+    colEdges.push(leftBase + Math.round(w * Math.min(1, acc)));
+  }
+  colEdges[colEdges.length - 1] = leftBase + w;
+
+  const byTier = new Map();
+  slots.forEach((s, idx) => {
+    const t = s.tier || "secondary";
+    if (!byTier.has(t)) byTier.set(t, []);
+    byTier.get(t).push(idx);
+  });
+
+  const nextRects = rects.map((r) => ({ ...r }));
+  activeTiers.forEach((tier, cIdx) => {
+    const indices = byTier.get(tier) || [];
+    const x0 = colEdges[cIdx];
+    const x1 = colEdges[cIdx + 1];
+    const colW = Math.max(120, x1 - x0);
+    const splitKey = `hero-stack:${tier}`;
+    const rRatios = Array.isArray(rowSplits[splitKey]) && rowSplits[splitKey].length === indices.length
+      ? rowSplits[splitKey]
+      : indices.map(() => 1 / Math.max(1, indices.length));
+
+    let yCursor = topBase;
+    let rAcc = 0;
+    indices.forEach((slotIdx, i) => {
+      rAcc += rRatios[i];
+      const yNext = i === indices.length - 1
+        ? topBase + h
+        : topBase + Math.round(h * Math.min(1, rAcc));
+      const rowH = Math.max(80, yNext - yCursor);
+      nextRects[slotIdx] = clampRectToWorkarea({
+        left: x0,
+        top: yCursor,
+        width: colW,
+        height: rowH
+      }, area);
+      yCursor = yNext;
+    });
+  });
+
+  return nextRects;
+}
+
 function runTilePanesSerialized(msg) {
   tilingPromise = tilingPromise.catch((error) => {
     console.error("[VideoWall] recovering tile queue after failed pass", error);
@@ -923,8 +982,12 @@ function runTilePanesSerialized(msg) {
     const layoutPaneCount = reflow ? Math.max(activeSlots.length, 1) : totalPanes;
 
     const allGridSlots = msg.slots.slice(0, layoutPaneCount);
-    const fullRects = computeSlotRects(allGridSlots, layout, area, { reflow });
-    const flowedRects = computeSlotRects(activeSlots, layout, area, { reflow });
+    let fullRects = computeSlotRects(allGridSlots, layout, area, { reflow });
+    let flowedRects = computeSlotRects(activeSlots, layout, area, { reflow });
+    if (msg.customBoundaries && Array.isArray(msg.customBoundaries.colRatios) && msg.customBoundaries.colRatios.length >= 2) {
+      fullRects = applyCustomColumnBoundaries(fullRects, allGridSlots, area, msg.customBoundaries);
+      flowedRects = applyCustomColumnBoundaries(flowedRects, activeSlots, area, msg.customBoundaries);
+    }
 
     const allWins = await getCachedNormalWindows(Boolean(msg.forceRefreshWindows));
     const updated = [];

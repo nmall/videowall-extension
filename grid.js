@@ -380,6 +380,10 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
     controllerWindowId,
     devicePixelRatio: window.devicePixelRatio,
     layout: layoutSelect.value,
+    customBoundaries: {
+      colRatios: Array.isArray(customColRatios) ? customColRatios : null,
+      rowSplits: Object.fromEntries(customRowSplits.entries())
+    },
     reflow: reflowOverride !== null ? Boolean(reflowOverride) : Boolean(reflowToggle?.checked),
     totalPanes: panes.length,
     slots,
@@ -476,6 +480,134 @@ function lcm(a, b) {
   return Math.max(1, Math.round((a * b) / gcd(a, b)));
 }
 
+
+// Boundary split state (normalized 0..1 ratios) for interactive boundary dragging
+let customColRatios = null; // e.g. [0.50, 0.28] for 3 cols -> widths [50%, 28%, 22%]
+let customRowSplits = new Map(); // key -> array of cumulative ratios in (0, 1)
+
+function getDefaultColumnRatios(layout, counts) {
+  if (layout === "hero-stack") {
+    const weights = [];
+    if (counts.hero > 0) weights.push(3.2);
+    if (counts.secondary > 0) weights.push(1.8);
+    if (counts.tertiary > 0) weights.push(1.4);
+    if (!weights.length) return [1];
+    const sum = weights.reduce((a, b) => a + b, 0);
+    return weights.map((w) => w / sum);
+  }
+  if (layout === "1x2") return [0.5, 0.5];
+  if (layout === "2x1") return [1];
+  if (layout === "3x3") return [1 / 3, 1 / 3, 1 / 3];
+  if (layout === "hero-left") return [1.85 / 2.85, 1 / 2.85];
+  if (layout === "hero-top") return [1 / 3, 1 / 3, 1 / 3];
+  const cols = Math.max(1, Math.round(Math.sqrt(Math.max(1, panes.length))));
+  return Array.from({ length: cols }, () => 1 / cols);
+}
+
+function ensureColumnRatios(layout, counts) {
+  const defaults = getDefaultColumnRatios(layout, counts);
+  if (!Array.isArray(customColRatios) || customColRatios.length !== defaults.length) {
+    customColRatios = defaults;
+  }
+  return customColRatios;
+}
+
+function startBoundaryDrag(e, mode, meta) {
+  e.preventDefault();
+  e.stopPropagation();
+
+  const rect = gridContainer.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+
+  const handleEl = e.currentTarget;
+  handleEl.classList.add("active");
+  document.body.classList.add(mode === "col" ? "resizing-col" : "resizing-row");
+
+  const counts = countTiers(panes);
+  const layout = layoutSelect?.value || "hero-stack";
+  const cols = ensureColumnRatios(layout, counts).slice();
+  const rowKey = meta.rowGroupKey || "default";
+  const rowCount = Math.max(2, meta.rowCount || 2);
+  let rowRatios = customRowSplits.get(rowKey);
+  if (!Array.isArray(rowRatios) || rowRatios.length !== rowCount) {
+    rowRatios = Array.from({ length: rowCount }, () => 1 / rowCount);
+  } else {
+    rowRatios = rowRatios.slice();
+  }
+
+  const onMove = (moveEvent) => {
+    if (mode === "col") {
+      const colIdx = meta.colIndex;
+      if (colIdx < 0 || colIdx >= cols.length - 1) return;
+      const combined = cols[colIdx] + cols[colIdx + 1];
+      const minShare = 0.12;
+      const maxShare = Math.max(minShare, combined - minShare);
+
+      // Compute left edge of colIdx in normalized container space
+      let leftEdge = 0;
+      for (let i = 0; i < colIdx; i++) leftEdge += cols[i];
+      const relX = Math.max(0, Math.min(1, (moveEvent.clientX - rect.left) / rect.width));
+      const nextFirst = Math.max(minShare, Math.min(maxShare, relX - leftEdge));
+      cols[colIdx] = nextFirst;
+      cols[colIdx + 1] = Math.max(minShare, combined - nextFirst);
+
+      customColRatios = cols;
+      gridContainer.style.gridTemplateColumns = cols.map((c) => `${(c * 100).toFixed(2)}%`).join(" ");
+    } else {
+      const rowIdx = meta.rowIndex;
+      const groupTopPx = meta.groupTopPx ?? rect.top;
+      const groupHeightPx = Math.max(40, meta.groupHeightPx ?? rect.height);
+      if (rowIdx < 0 || rowIdx >= rowRatios.length - 1) return;
+
+      const combined = rowRatios[rowIdx] + rowRatios[rowIdx + 1];
+      const minShare = 0.14;
+      const maxShare = Math.max(minShare, combined - minShare);
+
+      let topEdge = 0;
+      for (let i = 0; i < rowIdx; i++) topEdge += rowRatios[i];
+      const relY = Math.max(0, Math.min(1, (moveEvent.clientY - groupTopPx) / groupHeightPx));
+      const nextFirst = Math.max(minShare, Math.min(maxShare, relY - topEdge));
+      rowRatios[rowIdx] = nextFirst;
+      rowRatios[rowIdx + 1] = Math.max(minShare, combined - nextFirst);
+
+      customRowSplits.set(rowKey, rowRatios);
+      renderGrid();
+    }
+  };
+
+  const onUp = async () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    handleEl.classList.remove("active");
+    document.body.classList.remove("resizing-col", "resizing-row");
+    await syncTileWindows({ raisePaneWindows: false });
+  };
+
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+}
+
+function gcd(a, b) {
+  let x = Math.max(1, Math.abs(Math.round(a)));
+  let y = Math.max(1, Math.abs(Math.round(b)));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function lcm(a, b) {
+  return Math.max(1, Math.round((a * b) / gcd(a, b)));
+}
+
+function getRowRatioList(groupKey, count) {
+  const existing = customRowSplits.get(groupKey);
+  if (Array.isArray(existing) && existing.length === count) return existing;
+  return Array.from({ length: Math.max(1, count) }, () => 1 / Math.max(1, count));
+}
+
 function renderGrid() {
   gridContainer.innerHTML = "";
 
@@ -484,28 +616,17 @@ function renderGrid() {
   const isHeroStack = currentLayout === "hero-stack";
   gridContainer.className = `layout-${currentLayout}`;
 
+  const colRatios = ensureColumnRatios(currentLayout, counts);
+  const colCount = colRatios.length;
+  gridContainer.style.gridTemplateColumns = colRatios.map((r) => `${(r * 100).toFixed(2)}%`).join(" ");
+
   let totalRowUnits = 6;
-
   if (isHeroStack) {
-    const hasHero = counts.hero > 0;
-    const hasSec = counts.secondary > 0;
-    const hasTert = counts.tertiary > 0;
-
-    // Strictly left-to-right: Hero (biggest) -> Secondary (medium) -> Tertiary (smallest)
-    const colsSpec = [
-      ...(hasHero ? ["3.2fr"] : []),
-      ...(hasSec ? ["1.8fr"] : []),
-      ...(hasTert ? ["1.4fr"] : [])
-    ].join(" ") || "1fr";
-
     totalRowUnits = [counts.hero, counts.secondary, counts.tertiary]
       .filter((n) => n > 0)
-      .reduce((acc, n) => lcm(acc, n), 1);
-
-    gridContainer.style.gridTemplateColumns = colsSpec;
+      .reduce((acc, n) => lcm(acc, n), 1) * 10;
     gridContainer.style.gridTemplateRows = `repeat(${totalRowUnits}, 1fr)`;
   } else {
-    gridContainer.style.gridTemplateColumns = "";
     gridContainer.style.gridTemplateRows = "";
   }
 
@@ -513,42 +634,105 @@ function renderGrid() {
   let secSeen = 0;
   let tertSeen = 0;
 
+  const heroColIdx = counts.hero > 0 ? 0 : -1;
+  const secColIdx = counts.secondary > 0 ? (heroColIdx >= 0 ? heroColIdx + 1 : 0) : -1;
+  const tertColIdx = counts.tertiary > 0 ? ((secColIdx >= 0 ? secColIdx : heroColIdx) >= 0 ? (secColIdx >= 0 ? secColIdx : heroColIdx) + 1 : 0) : -1;
+
+  const heroRows = getRowRatioList("hero-stack:hero", Math.max(1, counts.hero));
+  const secRows = getRowRatioList("hero-stack:secondary", Math.max(1, counts.secondary));
+  const tertRows = getRowRatioList("hero-stack:tertiary", Math.max(1, counts.tertiary));
+
+  function rowSpanFromRatios(ratios, idx, totalUnits) {
+    let startFrac = 0;
+    for (let i = 0; i < idx; i++) startFrac += ratios[i];
+    let endFrac = startFrac + (ratios[idx] ?? (1 / ratios.length));
+    if (idx === ratios.length - 1) endFrac = 1;
+    const startRow = Math.max(1, Math.min(totalUnits, Math.round(startFrac * totalUnits) + 1));
+    const endRow = idx === ratios.length - 1
+      ? totalUnits + 1
+      : Math.max(startRow + 1, Math.min(totalUnits + 1, Math.round(endFrac * totalUnits) + 1));
+    return [startRow, endRow];
+  }
+
   panes.forEach((pane, index) => {
     const paneEl = document.createElement("div");
     paneEl.className = "pane";
     paneEl.dataset.index = index;
     paneEl.dataset.tier = pane.tier || "secondary";
 
-    if (isHeroStack) {
-      const heroCol = counts.hero > 0 ? 1 : 0;
-      const secCol = counts.secondary > 0 ? (heroCol || 0) + 1 : 0;
-      const tertCol = counts.tertiary > 0 ? (secCol || heroCol || 0) + 1 : 0;
+    let assignedColIdx = index % Math.max(1, colCount);
+    let canResizeRight = assignedColIdx < colCount - 1;
+    let rowDragMeta = null;
 
+    if (isHeroStack) {
       if (pane.tier === "hero") {
-        const heroCount = Math.max(1, counts.hero);
-        const span = Math.max(1, Math.floor(totalRowUnits / heroCount));
-        const startRow = heroSeen * span + 1;
-        const endRow = heroSeen === heroCount - 1 ? totalRowUnits + 1 : startRow + span;
-        heroSeen += 1;
-        paneEl.style.gridColumn = `${heroCol}`;
-        paneEl.style.gridRow = `${startRow} / ${endRow}`;
+        const idxInTier = heroSeen++;
+        assignedColIdx = heroColIdx;
+        canResizeRight = assignedColIdx < colCount - 1;
+        const [rStart, rEnd] = rowSpanFromRatios(heroRows, idxInTier, totalRowUnits);
+        paneEl.style.gridColumn = `${assignedColIdx + 1}`;
+        paneEl.style.gridRow = `${rStart} / ${rEnd}`;
+        if (idxInTier < counts.hero - 1) {
+          rowDragMeta = {
+            rowGroupKey: "hero-stack:hero",
+            rowCount: counts.hero,
+            rowIndex: idxInTier
+          };
+        }
       } else if (pane.tier === "tertiary") {
-        const tertCount = Math.max(1, counts.tertiary);
-        const span = Math.max(1, Math.floor(totalRowUnits / tertCount));
-        const startRow = tertSeen * span + 1;
-        const endRow = tertSeen === tertCount - 1 ? totalRowUnits + 1 : startRow + span;
-        tertSeen += 1;
-        paneEl.style.gridColumn = `${tertCol}`;
-        paneEl.style.gridRow = `${startRow} / ${endRow}`;
+        const idxInTier = tertSeen++;
+        assignedColIdx = tertColIdx;
+        canResizeRight = assignedColIdx < colCount - 1;
+        const [rStart, rEnd] = rowSpanFromRatios(tertRows, idxInTier, totalRowUnits);
+        paneEl.style.gridColumn = `${assignedColIdx + 1}`;
+        paneEl.style.gridRow = `${rStart} / ${rEnd}`;
+        if (idxInTier < counts.tertiary - 1) {
+          rowDragMeta = {
+            rowGroupKey: "hero-stack:tertiary",
+            rowCount: counts.tertiary,
+            rowIndex: idxInTier
+          };
+        }
       } else {
-        const secCount = Math.max(1, counts.secondary);
-        const span = Math.max(1, Math.floor(totalRowUnits / secCount));
-        const startRow = secSeen * span + 1;
-        const endRow = secSeen === secCount - 1 ? totalRowUnits + 1 : startRow + span;
-        secSeen += 1;
-        paneEl.style.gridColumn = `${secCol}`;
-        paneEl.style.gridRow = `${startRow} / ${endRow}`;
+        const idxInTier = secSeen++;
+        assignedColIdx = secColIdx;
+        canResizeRight = assignedColIdx < colCount - 1;
+        const [rStart, rEnd] = rowSpanFromRatios(secRows, idxInTier, totalRowUnits);
+        paneEl.style.gridColumn = `${assignedColIdx + 1}`;
+        paneEl.style.gridRow = `${rStart} / ${rEnd}`;
+        if (idxInTier < counts.secondary - 1) {
+          rowDragMeta = {
+            rowGroupKey: "hero-stack:secondary",
+            rowCount: counts.secondary,
+            rowIndex: idxInTier
+          };
+        }
       }
+    }
+
+    if (canResizeRight && colCount > 1) {
+      const rightHandle = document.createElement("div");
+      rightHandle.className = "pane-resize-handle pane-resize-handle-right";
+      rightHandle.title = "Drag to resize column boundary";
+      rightHandle.addEventListener("pointerdown", (ev) => {
+        startBoundaryDrag(ev, "col", { colIndex: assignedColIdx });
+      });
+      paneEl.appendChild(rightHandle);
+    }
+
+    if (rowDragMeta) {
+      const bottomHandle = document.createElement("div");
+      bottomHandle.className = "pane-resize-handle pane-resize-handle-bottom";
+      bottomHandle.title = "Drag to resize vertical boundary";
+      bottomHandle.addEventListener("pointerdown", (ev) => {
+        const containerRect = gridContainer.getBoundingClientRect();
+        startBoundaryDrag(ev, "row", {
+          ...rowDragMeta,
+          groupTopPx: containerRect.top,
+          groupHeightPx: containerRect.height
+        });
+      });
+      paneEl.appendChild(bottomHandle);
     }
 
     paneEl.addEventListener("dragover", (e) => {
@@ -854,6 +1038,8 @@ function bindGlobalEvents() {
 
   layoutSelect.onchange = async (e) => {
     const val = e.target.value;
+    customColRatios = null;
+    customRowSplits.clear();
     gridContainer.className = `layout-${val}`;
     gridContainer.style.gridTemplateColumns = "";
     gridContainer.style.gridTemplateRows = "";

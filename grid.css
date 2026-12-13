@@ -248,3 +248,57 @@ dialog::backdrop {
   height: 16px;
   flex-shrink: 0;
 }
+
+.pane {
+  position: relative;
+}
+
+.pane-resize-handle {
+  position: absolute;
+  z-index: 15;
+  opacity: 0;
+  transition: opacity 0.12s ease, background-color 0.12s ease;
+}
+
+.pane:hover .pane-resize-handle,
+.pane-resize-handle.active {
+  opacity: 1;
+}
+
+.pane-resize-handle-right {
+  top: 0;
+  right: -5px;
+  width: 10px;
+  height: 100%;
+  cursor: col-resize;
+}
+
+.pane-resize-handle-right:hover,
+.pane-resize-handle-right.active {
+  background: rgba(59, 130, 246, 0.55);
+}
+
+.pane-resize-handle-bottom {
+  left: 0;
+  bottom: -5px;
+  width: 100%;
+  height: 10px;
+  cursor: row-resize;
+}
+
+.pane-resize-handle-bottom:hover,
+.pane-resize-handle-bottom.active {
+  background: rgba(59, 130, 246, 0.55);
+}
+
+body.resizing-col,
+body.resizing-col * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+body.resizing-row,
+body.resizing-row * {
+  cursor: row-resize !important;
+  user-select: none !important;
+}
