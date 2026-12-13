@@ -21,6 +21,21 @@
     volume: 0
   };
 
+  
+  if (!globalThis.__VW_HUD_WAKE_BOUND__) {
+    globalThis.__VW_HUD_WAKE_BOUND__ = true;
+    window.addEventListener("pointermove", () => {
+      if (isInActiveLayout || isPaneMaximized) {
+        scheduleHudAutoHide();
+      }
+    }, { passive: true });
+    window.addEventListener("pointerenter", () => {
+      if (isInActiveLayout || isPaneMaximized) {
+        scheduleHudAutoHide();
+      }
+    }, { passive: true });
+  }
+
   const STYLE_ID = "vw-max-style";
   const HUD_ID = "vw-hud";
   const KEEP_ATTR = "data-vw-keep";
@@ -306,6 +321,33 @@
     style.textContent += getMaximizedCssRules();
   }
 
+  
+  let hudHideTimer = null;
+
+  function setHudVisible(visible) {
+    const hud = document.getElementById(HUD_ID);
+    if (!hud) return;
+    if (visible) {
+      hud.style.opacity = "1";
+      hud.style.pointerEvents = "auto";
+    } else {
+      hud.style.opacity = "0";
+      hud.style.pointerEvents = "none";
+    }
+  }
+
+  function scheduleHudAutoHide() {
+    if (hudHideTimer) {
+      clearTimeout(hudHideTimer);
+      hudHideTimer = null;
+    }
+    setHudVisible(true);
+    hudHideTimer = setTimeout(() => {
+      hudHideTimer = null;
+      setHudVisible(false);
+    }, 2000);
+  }
+
   function renderHud(videoEl) {
     if (window.self !== window.top) return;
     if (!isInActiveLayout && !isPaneMaximized) return;
@@ -324,6 +366,7 @@
     const vol = muted ? 0 : (typeof desiredVolume === "number" ? desiredVolume : 1);
 
     hud.textContent = "";
+    scheduleHudAutoHide();
 
     const left = document.createElement("div");
     left.className = "vw-row";
@@ -542,6 +585,21 @@
     videoAudioSnapshots.clear();
   }
 
+  
+  function recoverBlackVideoFrame(videoEl) {
+    if (!videoEl) return;
+    try {
+      const wasPaused = videoEl.paused;
+      videoEl.style.transform = "translateZ(0)";
+      requestAnimationFrame(() => {
+        videoEl.style.transform = "";
+        if (!wasPaused && videoEl.readyState >= 2) {
+          videoEl.play().catch(() => {});
+        }
+      });
+    } catch (_) {}
+  }
+
   function applyMaximize() {
     if (!isPaneMaximized || isApplying) return;
     isApplying = true;
@@ -553,6 +611,7 @@
         markChain(videoEl);
         pruneNonChainNodes(document.body);
         videoEl.classList.add("vw-max-video");
+        recoverBlackVideoFrame(videoEl);
         applyAudio(desiredMuted, desiredVolume);
       }
       renderHud(videoEl);
@@ -618,8 +677,12 @@
     if (msg.type === "TOGGLE_PLAY_PAUSE") {
       const video = findLargestVideo() || document.querySelector("video");
       if (video) {
-        if (video.paused) video.play().catch(() => {});
-        else video.pause();
+        if (video.paused) {
+          const p = video.play();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        } else {
+          video.pause();
+        }
       }
       return Promise.resolve({ ok: true });
     }

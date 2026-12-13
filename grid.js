@@ -118,6 +118,23 @@ function insertBalancedPane(preferredTier = null) {
   return insertAt;
 }
 
+
+async function removePaneAtIndex(index) {
+  if (panes.length <= 1 || index < 0 || index >= panes.length) return;
+  const [removed] = panes.splice(index, 1);
+  customColRatios = null;
+  customRowSplits.clear();
+  reindexPanes();
+  updatePromoteDropdowns();
+  applyMuteNonPrimaryPolicy();
+  renderGrid();
+  if (removed?.tabId) {
+    await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: removed.tabId }).catch(() => {});
+  }
+  await notifyActiveLayoutTabs();
+  await syncTileWindows({ reflowOverride: true, raisePaneWindows: true });
+}
+
 function removeBalancedPane() {
   if (panes.length <= 1) return null;
 
@@ -429,6 +446,7 @@ async function swapPanes(idxA, idxB, focusTargetIdx = null) {
     panes[idxA][key] = panes[idxB][key];
     panes[idxB][key] = tmp;
   }
+  applyMuteNonPrimaryPolicy();
   renderGrid();
 
   const focusTabId = focusTargetIdx != null ? panes[focusTargetIdx]?.tabId : null;
@@ -788,7 +806,7 @@ function renderGrid() {
 
     const removeFromLayoutBtn = document.createElement("button");
     removeFromLayoutBtn.textContent = "✕";
-    removeFromLayoutBtn.title = "Remove from Layout (Keep Window Open)";
+    removeFromLayoutBtn.title = "Clear Tab from Pane (Keep Pane Slot)";
     removeFromLayoutBtn.onclick = async () => {
       const removedTabId = pane.tabId;
       const keepTier = pane.tier;
@@ -801,7 +819,14 @@ function renderGrid() {
       await syncTileWindows({ raisePaneWindows: true });
     };
 
-    actions.append(pickBtn, reloadBtn, removeFromLayoutBtn);
+    const deletePaneBtn = document.createElement("button");
+    deletePaneBtn.className = "btn-delete-pane";
+    deletePaneBtn.textContent = "− Pane";
+    deletePaneBtn.title = "Remove This Pane from Layout";
+    deletePaneBtn.disabled = panes.length <= 1;
+    deletePaneBtn.onclick = () => removePaneAtIndex(index);
+
+    actions.append(pickBtn, reloadBtn, removeFromLayoutBtn, deletePaneBtn);
     header.append(badge, actions);
     paneEl.appendChild(header);
 
@@ -1357,6 +1382,33 @@ function bindGlobalEvents() {
   };
 
   document.getElementById("btn-close-modal").onclick = () => modal.close();
+
+  let allMaximizedState = false;
+  document.getElementById("btn-toggle-maximize-all")?.addEventListener("click", async () => {
+    allMaximizedState = !allMaximizedState;
+    const btn = document.getElementById("btn-toggle-maximize-all");
+    if (btn) {
+      btn.textContent = allMaximizedState ? "🗗 Unmax All" : "⛶ Max All";
+    }
+    const entries = panes
+      .map((p, idx) => p.tabId ? ({
+        tabId: p.tabId,
+        overlay: {
+          paneIndex: idx,
+          promoteTargets,
+          paneCount: panes.length,
+          muted: Boolean(p.muted),
+          volume: typeof p.volume === "number" ? p.volume : (p.muted ? 0 : 1)
+        }
+      }) : null)
+      .filter(Boolean);
+    await api.runtime.sendMessage({
+      type: "SET_MAXIMIZE_ALL",
+      enabled: allMaximizedState,
+      entries
+    }).catch(() => {});
+  });
+
 
   const menuPairs = [
     ["btn-menu-panes", "menu-panes"],

@@ -1198,23 +1198,27 @@ api.runtime.onMessage.addListener((msg, sender) => {
     return (async () => {
       const tabIds = Array.isArray(msg.tabIds) ? msg.tabIds.filter(Boolean) : [];
       for (const tabId of tabIds) {
-        await ensureContentScript(tabId, true);
-        await api.tabs.sendMessage(tabId, { type: "TOGGLE_PLAY_PAUSE" }).catch(() => {});
         if (api.scripting?.executeScript) {
           await api.scripting.executeScript({
             target: { tabId, allFrames: true },
             func: () => {
-              const media = Array.from(document.querySelectorAll("video"));
-              const target = media.sort((a, b) => (b.videoWidth * b.videoHeight) - (a.videoWidth * a.videoHeight))[0] || media[0];
-              if (!target) return;
-              if (target.paused) {
-                target.play().catch(() => {});
-              } else {
-                target.pause();
-              }
+              const videos = Array.from(document.querySelectorAll("video"));
+              if (!videos.length) return;
+              const best = videos.sort((a, b) => ((b.videoWidth || 0) * (b.videoHeight || 0)) - ((a.videoWidth || 0) * (a.videoHeight || 0)))[0];
+              const shouldPause = !best.paused;
+              videos.forEach((v) => {
+                try {
+                  if (shouldPause) v.pause();
+                  else {
+                    const p = v.play();
+                    if (p && typeof p.catch === "function") p.catch(() => {});
+                  }
+                } catch (_) {}
+              });
             }
           }).catch(() => {});
         }
+        await api.tabs.sendMessage(tabId, { type: "TOGGLE_PLAY_PAUSE" }).catch(() => {});
       }
       return { ok: true };
     })();
@@ -1262,6 +1266,29 @@ api.runtime.onMessage.addListener((msg, sender) => {
     invalidateCaches();
     api.tabs.reload(msg.tabId).catch(() => {});
     return false;
+  }
+
+  if (msg.type === "SET_MAXIMIZE_ALL") {
+    return (async () => {
+      const entries = Array.isArray(msg.entries) ? msg.entries : [];
+      const enabled = Boolean(msg.enabled);
+      for (const entry of entries) {
+        if (!entry?.tabId) continue;
+        if (enabled) {
+          paneMaximizedTabIds.add(entry.tabId);
+        } else {
+          paneMaximizedTabIds.delete(entry.tabId);
+        }
+        await ensureContentScript(entry.tabId, true);
+        await api.tabs.sendMessage(entry.tabId, {
+          type: "SET_MAXIMIZED",
+          active: true,
+          enabled,
+          overlay: entry.overlay
+        }).catch(() => {});
+      }
+      return { ok: true };
+    })();
   }
 
   if (msg.type === "UNMAXIMIZE_TAB" && msg.tabId) {
