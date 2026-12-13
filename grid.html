@@ -20,28 +20,69 @@
         <option value="hero-top">Hero Top</option>
       </select>
 
-      <label class="toolbar-checkbox" for="reflow-toggle">
-        <input id="reflow-toggle" type="checkbox" />
-        Reflow
+      <button id="btn-tile-now" type="button" title="Tile active windows">🪟 Tile</button>
+
+      <div class="menu-wrap">
+        <button id="btn-menu-panes" type="button" class="menu-trigger" aria-expanded="false">Panes ▾</button>
+        <div id="menu-panes" class="menu-popover" hidden>
+          <div class="menu-section-title">Pane Count &amp; Reflow</div>
+          <div class="menu-row">
+            <button id="btn-add-pane" type="button">+ Pane</button>
+            <button id="btn-remove-pane" type="button">- Pane</button>
+            <label class="toolbar-checkbox" for="reflow-toggle">
+              <input id="reflow-toggle" type="checkbox" />
+              Reflow
+            </label>
+          </div>
+          <div class="menu-section-title">Add Pane to Column</div>
+          <div class="menu-row menu-row-col-add">
+            <button id="btn-add-col-hero" type="button">+ Hero</button>
+            <button id="btn-add-col-secondary" type="button">+ Sec</button>
+            <button id="btn-add-col-tertiary" type="button">+ Tert</button>
+          </div>
+          <div class="menu-section-title">Promote Targets</div>
+          <div class="menu-row menu-row-promote">
+            <select id="promote-target-1" aria-label="Promote Target 1"></select>
+            <select id="promote-target-2" aria-label="Promote Target 2"></select>
+            <select id="promote-target-3" aria-label="Promote Target 3"></select>
+          </div>
+        </div>
+      </div>
+
+      <div class="menu-wrap">
+        <button id="btn-menu-layouts" type="button" class="menu-trigger" aria-expanded="false">Layouts ▾</button>
+        <div id="menu-layouts" class="menu-popover menu-popover-wide" hidden>
+          <div class="menu-section-title">Save Current Layout As</div>
+          <div class="menu-row">
+            <input id="custom-layout-name" type="text" placeholder="Custom layout name..." autocomplete="off" />
+            <button id="btn-save-custom-layout" type="button">Save</button>
+          </div>
+          <div class="menu-section-title">Default Layout on Open</div>
+          <div class="menu-row">
+            <select id="default-layout-select" aria-label="Default Layout"></select>
+            <button id="btn-set-default-layout" type="button">Set Default</button>
+          </div>
+          <div id="saved-layouts-list" class="saved-layouts-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="toolbar-group toolbar-media-group">
+      <button id="btn-play-pause-all" type="button" title="Toggle play/pause across all assigned video tabs">⏯ Play/Pause</button>
+      <button id="btn-mute-all" type="button" title="Mute all assigned tabs">🔇 Mute</button>
+      <button id="btn-unmute-all" type="button" title="Unmute all assigned tabs">🔊 Unmute</button>
+      <label class="toolbar-checkbox" for="mute-except-primary-toggle" title="Mute all panes except the primary (Hero / Pane 1)">
+        <input id="mute-except-primary-toggle" type="checkbox" />
+        Mute non-primary
       </label>
 
-      <button id="btn-add-pane" type="button">+ Pane</button>
-      <button id="btn-remove-pane" type="button">- Pane</button>
-      <button id="btn-tile-now" type="button">🪟 Tile Windows</button>
-    </div>
-
-    <div class="toolbar-group">
-      <span>Promote Targets:</span>
-      <select id="promote-target-1" aria-label="Promote Target 1"></select>
-      <select id="promote-target-2" aria-label="Promote Target 2"></select>
-      <select id="promote-target-3" aria-label="Promote Target 3"></select>
-    </div>
-
-    <div class="toolbar-group">
-      <button id="btn-mute-all" type="button">🔇 Mute All</button>
-      <button id="btn-unmute-all" type="button">🔊 Unmute All</button>
-      <button id="btn-reload-all" type="button">🔄 Reload All</button>
-      <button id="btn-unload-all" type="button">⏹ Unload All</button>
+      <div class="menu-wrap">
+        <button id="btn-menu-session" type="button" class="menu-trigger" aria-expanded="false">Session ▾</button>
+        <div id="menu-session" class="menu-popover menu-popover-right" hidden>
+          <button id="btn-reload-all" type="button" class="menu-item-btn">🔄 Reload All</button>
+          <button id="btn-unload-all" type="button" class="menu-item-btn">⏹ Unload All</button>
+        </div>
+      </div>
     </div>
   </header>
 

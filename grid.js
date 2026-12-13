@@ -1005,6 +1005,22 @@ async function openTabPicker(paneIndex) {
 }
 
 function setMuteAll(muted) {
+  if (!muted && muteNonPrimaryEnabled) {
+    const primaryIdx = getPrimaryPaneIndex();
+    panes.forEach((pane, idx) => {
+      if (!pane.tabId) return;
+      const shouldMute = idx !== primaryIdx;
+      pane.muted = shouldMute;
+      pane.volume = shouldMute ? 0 : 1;
+      api.runtime.sendMessage({
+        type: "SET_TAB_MUTE",
+        tabId: pane.tabId,
+        muted: shouldMute
+      }).catch(() => {});
+    });
+    renderGrid();
+    return;
+  }
   panes.forEach((pane) => {
     if (!pane.tabId) return;
     pane.muted = Boolean(muted);
@@ -1022,6 +1038,262 @@ function setMuteAll(muted) {
   renderGrid();
 }
 
+
+const CUSTOM_LAYOUTS_KEY = "videowall.customLayouts.v1";
+const DEFAULT_LAYOUT_KEY = "videowall.defaultLayout.v1";
+const MUTE_NON_PRIMARY_KEY = "videowall.muteNonPrimary.v1";
+
+let customLayouts = {};
+let savedDefaultLayout = "hero-stack";
+let muteNonPrimaryEnabled = false;
+
+function getPrimaryPaneIndex() {
+  const heroIdx = panes.findIndex((p) => p.tier === "hero");
+  return heroIdx >= 0 ? heroIdx : 0;
+}
+
+function applyMuteNonPrimaryPolicy() {
+  if (!muteNonPrimaryEnabled) return;
+  const primaryIdx = getPrimaryPaneIndex();
+  panes.forEach((pane, idx) => {
+    if (!pane.tabId) return;
+    const shouldMute = idx !== primaryIdx;
+    if (pane.muted !== shouldMute) {
+      pane.muted = shouldMute;
+      pane.volume = shouldMute ? 0 : (pane.volume > 0 ? pane.volume : 1);
+      api.runtime.sendMessage({
+        type: "SET_TAB_MUTE",
+        tabId: pane.tabId,
+        muted: shouldMute
+      }).catch(() => {});
+    }
+  });
+}
+
+async function loadSavedPreferences() {
+  try {
+    const raw = await api.storage?.local?.get([CUSTOM_LAYOUTS_KEY, DEFAULT_LAYOUT_KEY, MUTE_NON_PRIMARY_KEY]);
+    if (raw?.[CUSTOM_LAYOUTS_KEY] && typeof raw[CUSTOM_LAYOUTS_KEY] === "object") {
+      customLayouts = raw[CUSTOM_LAYOUTS_KEY];
+    }
+    if (typeof raw?.[DEFAULT_LAYOUT_KEY] === "string" && raw[DEFAULT_LAYOUT_KEY]) {
+      savedDefaultLayout = raw[DEFAULT_LAYOUT_KEY];
+    }
+    if (typeof raw?.[MUTE_NON_PRIMARY_KEY] === "boolean") {
+      muteNonPrimaryEnabled = raw[MUTE_NON_PRIMARY_KEY];
+    }
+  } catch (_) {}
+}
+
+async function persistCustomLayouts() {
+  try {
+    await api.storage?.local?.set({ [CUSTOM_LAYOUTS_KEY]: customLayouts });
+  } catch (_) {}
+}
+
+async function persistDefaultLayout(val) {
+  savedDefaultLayout = val;
+  try {
+    await api.storage?.local?.set({ [DEFAULT_LAYOUT_KEY]: val });
+  } catch (_) {}
+}
+
+async function persistMuteNonPrimary(val) {
+  muteNonPrimaryEnabled = Boolean(val);
+  try {
+    await api.storage?.local?.set({ [MUTE_NON_PRIMARY_KEY]: muteNonPrimaryEnabled });
+  } catch (_) {}
+}
+
+function refreshLayoutSelectors() {
+  if (!layoutSelect) return;
+  const currentVal = layoutSelect.value;
+  const builtInOptions = [
+    { value: "hero-stack", label: "Hero + 2 Sec + 3 Tert (16:9)" },
+    { value: "2x2", label: "2x2 Grid" },
+    { value: "1x2", label: "1x2 Side-by-Side" },
+    { value: "2x1", label: "2x1 Stacked" },
+    { value: "3x3", label: "3x3 Grid" },
+    { value: "hero-left", label: "Hero Left" },
+    { value: "hero-top", label: "Hero Top" }
+  ];
+
+  const customNames = Object.keys(customLayouts).sort((a, b) => a.localeCompare(b));
+  layoutSelect.innerHTML = "";
+  builtInOptions.forEach((opt) => {
+    const o = document.createElement("option");
+    o.value = opt.value;
+    o.textContent = opt.label;
+    layoutSelect.appendChild(o);
+  });
+
+  customNames.forEach((name) => {
+    const o = document.createElement("option");
+    o.value = `custom:${name}`;
+    o.textContent = `★ ${name}`;
+    layoutSelect.appendChild(o);
+  });
+
+  const validValues = new Set(Array.from(layoutSelect.options).map((o) => o.value));
+  layoutSelect.value = validValues.has(currentVal) ? currentVal : "hero-stack";
+
+  const defaultSelect = document.getElementById("default-layout-select");
+  if (defaultSelect) {
+    defaultSelect.innerHTML = "";
+    builtInOptions.forEach((opt) => {
+      const o = document.createElement("option");
+      o.value = opt.value;
+      o.textContent = opt.label;
+      defaultSelect.appendChild(o);
+    });
+    customNames.forEach((name) => {
+      const o = document.createElement("option");
+      o.value = `custom:${name}`;
+      o.textContent = `★ ${name}`;
+      defaultSelect.appendChild(o);
+    });
+    defaultSelect.value = validValues.has(savedDefaultLayout) ? savedDefaultLayout : "hero-stack";
+  }
+
+  const listEl = document.getElementById("saved-layouts-list");
+  if (listEl) {
+    listEl.innerHTML = "";
+    if (!customNames.length) {
+      const empty = document.createElement("div");
+      empty.className = "pane-meta";
+      empty.textContent = "No custom layouts saved yet.";
+      listEl.appendChild(empty);
+    } else {
+      customNames.forEach((name) => {
+        const row = document.createElement("div");
+        row.className = "saved-layout-item";
+
+        const titleSpan = document.createElement("span");
+        titleSpan.className = "saved-layout-item-name";
+        titleSpan.textContent = name;
+
+        const actions = document.createElement("div");
+        actions.className = "saved-layout-actions";
+
+        const loadBtn = document.createElement("button");
+        loadBtn.type = "button";
+        loadBtn.textContent = "Load";
+        loadBtn.onclick = async () => {
+          layoutSelect.value = `custom:${name}`;
+          await applySelectedLayout(`custom:${name}`);
+        };
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.textContent = "✕";
+        delBtn.title = "Delete custom layout";
+        delBtn.onclick = async () => {
+          delete customLayouts[name];
+          await persistCustomLayouts();
+          if (savedDefaultLayout === `custom:${name}`) {
+            await persistDefaultLayout("hero-stack");
+          }
+          if (layoutSelect.value === `custom:${name}`) {
+            layoutSelect.value = "hero-stack";
+            await applySelectedLayout("hero-stack");
+          }
+          refreshLayoutSelectors();
+        };
+
+        actions.append(loadBtn, delBtn);
+        row.append(titleSpan, actions);
+        listEl.appendChild(row);
+      });
+    }
+  }
+}
+
+async function applySelectedLayout(val) {
+  customColRatios = null;
+  customRowSplits.clear();
+
+  if (val.startsWith("custom:")) {
+    const name = val.slice("custom:".length);
+    const def = customLayouts[name];
+    if (def && Array.isArray(def.tiers) && def.tiers.length > 0) {
+      gridContainer.className = "layout-hero-stack";
+      panes = def.tiers.map((tier, idx) => {
+        const existing = panes[idx];
+        return existing
+          ? { ...existing, id: idx, tier }
+          : makeEmptyPane(idx, tier);
+      });
+      if (Array.isArray(def.colRatios)) {
+        customColRatios = def.colRatios.slice();
+      }
+      if (def.rowSplits && typeof def.rowSplits === "object") {
+        customRowSplits = new Map(Object.entries(def.rowSplits));
+      }
+      reindexPanes();
+      updatePromoteDropdowns();
+      applyMuteNonPrimaryPolicy();
+      renderGrid();
+      await syncTileWindows({ raisePaneWindows: true });
+      return;
+    }
+  }
+
+  gridContainer.className = `layout-${val}`;
+  gridContainer.style.gridTemplateColumns = "";
+  gridContainer.style.gridTemplateRows = "";
+
+  const requiredCount =
+    val === "3x3" ? 9 :
+    val === "hero-stack" ? 6 :
+    (val === "1x2" || val === "2x1") ? 2 : 4;
+
+  const assignedTiers = getDefaultTiersForLayout(val, Math.max(panes.length, requiredCount));
+  panes = panes.map((pane, idx) => ({
+    ...pane,
+    id: idx,
+    tier: assignedTiers[idx] || "secondary"
+  }));
+  while (panes.length < requiredCount) {
+    insertBalancedPane();
+  }
+  reindexPanes();
+  updatePromoteDropdowns();
+  applyMuteNonPrimaryPolicy();
+  renderGrid();
+  await syncTileWindows({ raisePaneWindows: true });
+}
+
+function addPaneToColumn(targetTier) {
+  const validTier = ["hero", "secondary", "tertiary"].includes(targetTier) ? targetTier : "secondary";
+  const newPane = makeEmptyPane(panes.length, validTier);
+  const tierOrder = { hero: 0, secondary: 1, tertiary: 2 };
+  const targetRank = tierOrder[validTier];
+  let insertAt = panes.length;
+  for (let i = 0; i < panes.length; i++) {
+    const r = tierOrder[panes[i].tier] ?? 1;
+    if (r > targetRank) {
+      insertAt = i;
+      break;
+    }
+  }
+  panes.splice(insertAt, 0, newPane);
+  customColRatios = null;
+  customRowSplits.clear();
+  reindexPanes();
+  updatePromoteDropdowns();
+  applyMuteNonPrimaryPolicy();
+  renderGrid();
+}
+
+function closeAllMenus() {
+  document.querySelectorAll(".menu-popover").forEach((pop) => {
+    pop.hidden = true;
+  });
+  document.querySelectorAll(".menu-trigger").forEach((btn) => {
+    btn.setAttribute("aria-expanded", "false");
+  });
+}
+
 function bindGlobalEvents() {
   if (tabFilterInput) {
     tabFilterInput.addEventListener("input", (e) => {
@@ -1036,33 +1308,7 @@ function bindGlobalEvents() {
     addAllTabsBtn.addEventListener("click", handleAddAllFilteredTabs);
   }
 
-  layoutSelect.onchange = async (e) => {
-    const val = e.target.value;
-    customColRatios = null;
-    customRowSplits.clear();
-    gridContainer.className = `layout-${val}`;
-    gridContainer.style.gridTemplateColumns = "";
-    gridContainer.style.gridTemplateRows = "";
-
-    const requiredCount =
-      val === "3x3" ? 9 :
-      val === "hero-stack" ? 6 :
-      (val === "1x2" || val === "2x1") ? 2 : 4;
-
-    const assignedTiers = getDefaultTiersForLayout(val, Math.max(panes.length, requiredCount));
-    panes = panes.map((pane, idx) => ({
-      ...pane,
-      id: idx,
-      tier: assignedTiers[idx] || "secondary"
-    }));
-    while (panes.length < requiredCount) {
-      insertBalancedPane();
-    }
-    reindexPanes();
-    updatePromoteDropdowns();
-    renderGrid();
-    await syncTileWindows({ raisePaneWindows: true });
-  };
+  layoutSelect.onchange = async (e) => applySelectedLayout(e.target.value);
 
   if (reflowToggle) {
     reflowToggle.onchange = async () => {
@@ -1111,6 +1357,89 @@ function bindGlobalEvents() {
   };
 
   document.getElementById("btn-close-modal").onclick = () => modal.close();
+
+  const menuPairs = [
+    ["btn-menu-panes", "menu-panes"],
+    ["btn-menu-layouts", "menu-layouts"],
+    ["btn-menu-session", "menu-session"]
+  ];
+  menuPairs.forEach(([btnId, popId]) => {
+    const trigger = document.getElementById(btnId);
+    const popover = document.getElementById(popId);
+    if (!trigger || !popover) return;
+    trigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = popover.hidden;
+      closeAllMenus();
+      popover.hidden = !willOpen;
+      trigger.setAttribute("aria-expanded", String(willOpen));
+    });
+  });
+
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".menu-wrap")) {
+      closeAllMenus();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeAllMenus();
+    }
+  });
+
+  document.getElementById("btn-add-col-hero")?.addEventListener("click", async () => {
+    addPaneToColumn("hero");
+    await syncTileWindows({ raisePaneWindows: true });
+  });
+  document.getElementById("btn-add-col-secondary")?.addEventListener("click", async () => {
+    addPaneToColumn("secondary");
+    await syncTileWindows({ raisePaneWindows: true });
+  });
+  document.getElementById("btn-add-col-tertiary")?.addEventListener("click", async () => {
+    addPaneToColumn("tertiary");
+    await syncTileWindows({ raisePaneWindows: true });
+  });
+
+  document.getElementById("btn-save-custom-layout")?.addEventListener("click", async () => {
+    const input = document.getElementById("custom-layout-name");
+    const rawName = (input?.value || "").trim();
+    if (!rawName) return;
+    customLayouts[rawName] = {
+      tiers: panes.map((p) => p.tier || "secondary"),
+      colRatios: Array.isArray(customColRatios) ? customColRatios.slice() : null,
+      rowSplits: Object.fromEntries(customRowSplits.entries())
+    };
+    await persistCustomLayouts();
+    refreshLayoutSelectors();
+    layoutSelect.value = `custom:${rawName}`;
+    if (input) input.value = "";
+  });
+
+  document.getElementById("btn-set-default-layout")?.addEventListener("click", async () => {
+    const defaultSelect = document.getElementById("default-layout-select");
+    if (!defaultSelect?.value) return;
+    await persistDefaultLayout(defaultSelect.value);
+    refreshLayoutSelectors();
+  });
+
+  document.getElementById("btn-play-pause-all")?.addEventListener("click", () => {
+    const tabIds = panes.map((p) => p.tabId).filter(Boolean);
+    if (!tabIds.length) return;
+    api.runtime.sendMessage({ type: "TOGGLE_PLAY_PAUSE_ALL", tabIds }).catch(() => {});
+  });
+
+  const muteNonPrimaryEl = document.getElementById("mute-except-primary-toggle");
+  if (muteNonPrimaryEl) {
+    muteNonPrimaryEl.checked = muteNonPrimaryEnabled;
+    muteNonPrimaryEl.onchange = async () => {
+      await persistMuteNonPrimary(muteNonPrimaryEl.checked);
+      if (muteNonPrimaryEl.checked) {
+        applyMuteNonPrimaryPolicy();
+        renderGrid();
+      }
+    };
+  }
 }
 
 init();

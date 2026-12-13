@@ -1194,6 +1194,32 @@ api.runtime.onMessage.addListener((msg, sender) => {
     })();
   }
 
+  if (msg.type === "TOGGLE_PLAY_PAUSE_ALL") {
+    return (async () => {
+      const tabIds = Array.isArray(msg.tabIds) ? msg.tabIds.filter(Boolean) : [];
+      for (const tabId of tabIds) {
+        await ensureContentScript(tabId, true);
+        await api.tabs.sendMessage(tabId, { type: "TOGGLE_PLAY_PAUSE" }).catch(() => {});
+        if (api.scripting?.executeScript) {
+          await api.scripting.executeScript({
+            target: { tabId, allFrames: true },
+            func: () => {
+              const media = Array.from(document.querySelectorAll("video"));
+              const target = media.sort((a, b) => (b.videoWidth * b.videoHeight) - (a.videoWidth * a.videoHeight))[0] || media[0];
+              if (!target) return;
+              if (target.paused) {
+                target.play().catch(() => {});
+              } else {
+                target.pause();
+              }
+            }
+          }).catch(() => {});
+        }
+      }
+      return { ok: true };
+    })();
+  }
+
   if (msg.type === "SET_TAB_MUTE" && msg.tabId) {
     return (async () => {
       const muted = Boolean(msg.muted);

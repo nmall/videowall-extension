@@ -615,6 +615,15 @@
       }
       return Promise.resolve({ ok: true, maximized: isPaneMaximized });
     }
+    if (msg.type === "TOGGLE_PLAY_PAUSE") {
+      const video = findLargestVideo() || document.querySelector("video");
+      if (video) {
+        if (video.paused) video.play().catch(() => {});
+        else video.pause();
+      }
+      return Promise.resolve({ ok: true });
+    }
+
     if (msg.type === "SET_MUTE") {
       desiredMuted = Boolean(msg.muted);
       if (!desiredMuted && (desiredVolume === null || desiredVolume === 0)) desiredVolume = 1;
