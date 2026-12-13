@@ -75,36 +75,6 @@ button:hover {
   grid-template-rows: repeat(6, 1fr);
 }
 
-#grid-container.layout-hero-stack .pane:nth-child(1) {
-  grid-column: 1;
-  grid-row: 1 / 7;
-}
-
-#grid-container.layout-hero-stack .pane:nth-child(2) {
-  grid-column: 2;
-  grid-row: 1 / 4;
-}
-
-#grid-container.layout-hero-stack .pane:nth-child(3) {
-  grid-column: 2;
-  grid-row: 4 / 7;
-}
-
-#grid-container.layout-hero-stack .pane:nth-child(4) {
-  grid-column: 3;
-  grid-row: 1 / 3;
-}
-
-#grid-container.layout-hero-stack .pane:nth-child(5) {
-  grid-column: 3;
-  grid-row: 3 / 5;
-}
-
-#grid-container.layout-hero-stack .pane:nth-child(6) {
-  grid-column: 3;
-  grid-row: 5 / 7;
-}
-
 #grid-container.layout-1x2 {
   grid-template-columns: repeat(2, 1fr);
   grid-template-rows: 1fr;
@@ -145,6 +115,18 @@ button:hover {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+.pane[data-tier="hero"] {
+  border-color: rgba(59, 130, 246, 0.55);
+}
+
+.pane[data-tier="hero"] .pane-badge {
+  background: rgba(37, 99, 235, 0.28);
+  color: #bfdbfe;
+}
+
+.pane[data-tier="tertiary"] .pane-badge {
+  color: #a1a1aa;
 }
 
 .pane.drag-over {

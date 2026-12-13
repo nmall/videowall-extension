@@ -8,14 +8,149 @@ const controllerWindowId = params.get("controllerWindowId")
 const FILTER_STORAGE_KEY = "videowall.tabPickerFilter";
 
 let myTabId = null;
-let panes = [
-  { id: 0, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 },
-  { id: 1, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 },
-  { id: 2, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 },
-  { id: 3, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 },
-  { id: 4, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 },
-  { id: 5, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 }
-];
+function makeEmptyPane(id, tier = "tertiary") {
+  return { id, tier, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 };
+}
+
+function getDefaultTiersForLayout(layout, count = 6) {
+  if (layout === "hero-stack") {
+    const base = ["hero", "secondary", "secondary", "tertiary", "tertiary", "tertiary"];
+    if (count <= base.length) {
+      return base.slice(0, Math.max(count, 1));
+    }
+    const tiers = base.slice();
+    while (tiers.length < count) {
+      tiers.push(pickNextBalancedTier(tiers, layout));
+    }
+    return tiers;
+  }
+  if (layout === "hero-left" || layout === "hero-top") {
+    const tiers = ["hero"];
+    for (let i = 1; i < count; i++) tiers.push("secondary");
+    return tiers;
+  }
+  const tiers = [];
+  for (let i = 0; i < count; i++) tiers.push("secondary");
+  return tiers;
+}
+
+function countTiers(paneList) {
+  let hero = 0;
+  let secondary = 0;
+  let tertiary = 0;
+  for (const p of paneList) {
+    if (p.tier === "hero") hero += 1;
+    else if (p.tier === "tertiary") tertiary += 1;
+    else secondary += 1;
+  }
+  return { hero, secondary, tertiary };
+}
+
+/**
+ * Functional progression for (primary, secondary, tertiary):
+ *   (1,2,3) -> (1,3,3) -> (1,3,4) -> (2,3,4) -> (2,4,4) -> (3,4,4)
+ * - If secondary < tertiary and secondary < primary + 2: bump secondary to catch up
+ * - Else if tertiary <= secondary (i.e. tertiary < secondary + 1): bump tertiary to step ahead
+ * - Else: bump primary (hero)
+ */
+function nextBalancedTuple(p, s, t) {
+  if (s < t && s < p + 2) {
+    return [p, s + 1, t];
+  }
+  if (t <= s) {
+    return [p, s, t + 1];
+  }
+  return [p + 1, s, t];
+}
+
+function pickNextBalancedTier(paneOrTierList, layout = layoutSelect?.value || "hero-stack") {
+  const counts = Array.isArray(paneOrTierList) && typeof paneOrTierList[0] === "string"
+    ? paneOrTierList.reduce(
+        (acc, t) => {
+          if (t === "hero") acc.hero += 1;
+          else if (t === "tertiary") acc.tertiary += 1;
+          else acc.secondary += 1;
+          return acc;
+        },
+        { hero: 0, secondary: 0, tertiary: 0 }
+      )
+    : countTiers(paneOrTierList);
+
+  if (layout === "hero-stack") {
+    if (counts.hero === 0) return "hero";
+    const [np, ns, nt] = nextBalancedTuple(counts.hero, counts.secondary, counts.tertiary);
+    if (np > counts.hero) return "hero";
+    if (ns > counts.secondary) return "secondary";
+    if (nt > counts.tertiary) return "tertiary";
+    return "secondary";
+  }
+
+  if (layout === "hero-left" || layout === "hero-top") {
+    return counts.hero === 0 ? "hero" : "secondary";
+  }
+
+  return "secondary";
+}
+
+function reindexPanes() {
+  panes.forEach((pane, idx) => {
+    pane.id = idx;
+  });
+}
+
+function insertBalancedPane(preferredTier = null) {
+  const layout = layoutSelect?.value || "hero-stack";
+  const chosenTier = preferredTier || pickNextBalancedTier(panes, layout);
+
+  let insertAt = panes.length;
+  if (chosenTier === "hero") {
+    const lastHeroIdx = panes.map((p) => p.tier).lastIndexOf("hero");
+    insertAt = lastHeroIdx >= 0 ? lastHeroIdx + 1 : 0;
+  } else if (chosenTier === "secondary") {
+    const lastSecIdx = panes.map((p) => p.tier).lastIndexOf("secondary");
+    const lastHeroIdx = panes.map((p) => p.tier).lastIndexOf("hero");
+    insertAt = lastSecIdx >= 0 ? lastSecIdx + 1 : (lastHeroIdx >= 0 ? lastHeroIdx + 1 : panes.length);
+  }
+
+  const newPane = makeEmptyPane(insertAt, chosenTier);
+  panes.splice(insertAt, 0, newPane);
+  reindexPanes();
+  return insertAt;
+}
+
+function removeBalancedPane() {
+  if (panes.length <= 1) return null;
+
+  const removalPriority = ["tertiary", "secondary", "hero"];
+  let removeIdx = -1;
+
+  for (const tier of removalPriority) {
+    for (let i = panes.length - 1; i >= 0; i--) {
+      if (panes[i].tier === tier && panes[i].tabId == null) {
+        removeIdx = i;
+        break;
+      }
+    }
+    if (removeIdx >= 0) break;
+  }
+
+  if (removeIdx < 0) {
+    for (const tier of removalPriority) {
+      const idx = panes.map((p) => p.tier).lastIndexOf(tier);
+      if (idx >= 0 && panes.length > 1) {
+        removeIdx = idx;
+        break;
+      }
+    }
+  }
+
+  if (removeIdx < 0) removeIdx = panes.length - 1;
+  const [removed] = panes.splice(removeIdx, 1);
+  reindexPanes();
+  return removed || null;
+}
+
+let panes = getDefaultTiersForLayout("hero-stack", 6).map((tier, id) => makeEmptyPane(id, tier));
 
 let promoteTargets = [0, 1, 2];
 let activePickerPaneIndex = null;
@@ -30,9 +165,7 @@ const modal = document.getElementById("tab-picker-modal");
 const tabFilterInput = document.getElementById("tab-filter-input");
 const addAllTabsBtn = document.getElementById("btn-add-all-tabs");
 
-function makeEmptyPane(id) {
-  return { id, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 };
-}
+
 
 function loadSavedFilter() {
   try {
@@ -107,13 +240,13 @@ async function applyAddTabCommand(msg) {
     : (existingIdx >= 0 ? existingIdx : panes.findIndex((p) => p.tabId == null));
 
   if (idx < 0) {
-    idx = panes.length;
-    panes.push(makeEmptyPane(idx));
+    idx = insertBalancedPane();
     updatePromoteDropdowns();
   }
 
   if (existingIdx >= 0 && existingIdx !== idx) {
-    panes[existingIdx] = makeEmptyPane(existingIdx);
+    const prevTier = panes[existingIdx].tier;
+    panes[existingIdx] = makeEmptyPane(existingIdx, prevTier);
   }
 
   const previousTabId = panes[idx].tabId;
@@ -121,6 +254,7 @@ async function applyAddTabCommand(msg) {
   const slotWindowId = panes[idx].windowId ?? (idx === 0 ? (tab.windowId ?? null) : null);
 
   panes[idx] = {
+    ...panes[idx],
     id: idx,
     tabId: tab.tabId,
     windowId: slotWindowId,
@@ -181,7 +315,8 @@ function handleControllerMessages(msg) {
       pane.windowId === msg.windowId && (msg.tabId == null || pane.tabId === msg.tabId)
     );
     if (paneIndex >= 0) {
-      panes[paneIndex] = makeEmptyPane(paneIndex);
+      const keepTier = panes[paneIndex].tier;
+      panes[paneIndex] = makeEmptyPane(paneIndex, keepTier);
       renderGrid();
       void (async () => {
         await notifyActiveLayoutTabs();
@@ -225,9 +360,10 @@ async function notifyActiveLayoutTabs() {
   }).catch(() => {});
 }
 
-async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefreshWindows = false, raisePaneWindows = false } = {}) {
+async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefreshWindows = false, raisePaneWindows = false, reflowOverride = null } = {}) {
   const slots = panes.map((p, paneIndex) => ({
     paneIndex,
+    tier: p.tier,
     tabId: p.tabId,
     windowId: p.windowId,
     overlay: {
@@ -244,7 +380,7 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
     controllerWindowId,
     devicePixelRatio: window.devicePixelRatio,
     layout: layoutSelect.value,
-    reflow: Boolean(reflowToggle?.checked),
+    reflow: reflowOverride !== null ? Boolean(reflowOverride) : Boolean(reflowToggle?.checked),
     totalPanes: panes.length,
     slots,
     focusTabId,
@@ -295,13 +431,125 @@ async function swapPanes(idxA, idxB, focusTargetIdx = null) {
   await syncTileWindows({ focusTabId, forceRefreshWindows: true });
 }
 
+function gcd(a, b) {
+  let x = Math.max(1, Math.abs(Math.round(a)));
+  let y = Math.max(1, Math.abs(Math.round(b)));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function lcm(a, b) {
+  return Math.max(1, Math.round((a * b) / gcd(a, b)));
+}
+
+function gcd(a, b) {
+  let x = Math.max(1, Math.abs(Math.round(a)));
+  let y = Math.max(1, Math.abs(Math.round(b)));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function lcm(a, b) {
+  return Math.max(1, Math.round((a * b) / gcd(a, b)));
+}
+
+function gcd(a, b) {
+  let x = Math.max(1, Math.abs(Math.round(a)));
+  let y = Math.max(1, Math.abs(Math.round(b)));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function lcm(a, b) {
+  return Math.max(1, Math.round((a * b) / gcd(a, b)));
+}
+
 function renderGrid() {
   gridContainer.innerHTML = "";
+
+  const counts = countTiers(panes);
+  const currentLayout = layoutSelect?.value || "hero-stack";
+  const isHeroStack = currentLayout === "hero-stack";
+  gridContainer.className = `layout-${currentLayout}`;
+
+  let totalRowUnits = 6;
+
+  if (isHeroStack) {
+    const hasHero = counts.hero > 0;
+    const hasSec = counts.secondary > 0;
+    const hasTert = counts.tertiary > 0;
+
+    // Strictly left-to-right: Hero (biggest) -> Secondary (medium) -> Tertiary (smallest)
+    const colsSpec = [
+      ...(hasHero ? ["3.2fr"] : []),
+      ...(hasSec ? ["1.8fr"] : []),
+      ...(hasTert ? ["1.4fr"] : [])
+    ].join(" ") || "1fr";
+
+    totalRowUnits = [counts.hero, counts.secondary, counts.tertiary]
+      .filter((n) => n > 0)
+      .reduce((acc, n) => lcm(acc, n), 1);
+
+    gridContainer.style.gridTemplateColumns = colsSpec;
+    gridContainer.style.gridTemplateRows = `repeat(${totalRowUnits}, 1fr)`;
+  } else {
+    gridContainer.style.gridTemplateColumns = "";
+    gridContainer.style.gridTemplateRows = "";
+  }
+
+  let heroSeen = 0;
+  let secSeen = 0;
+  let tertSeen = 0;
 
   panes.forEach((pane, index) => {
     const paneEl = document.createElement("div");
     paneEl.className = "pane";
     paneEl.dataset.index = index;
+    paneEl.dataset.tier = pane.tier || "secondary";
+
+    if (isHeroStack) {
+      const heroCol = counts.hero > 0 ? 1 : 0;
+      const secCol = counts.secondary > 0 ? (heroCol || 0) + 1 : 0;
+      const tertCol = counts.tertiary > 0 ? (secCol || heroCol || 0) + 1 : 0;
+
+      if (pane.tier === "hero") {
+        const heroCount = Math.max(1, counts.hero);
+        const span = Math.max(1, Math.floor(totalRowUnits / heroCount));
+        const startRow = heroSeen * span + 1;
+        const endRow = heroSeen === heroCount - 1 ? totalRowUnits + 1 : startRow + span;
+        heroSeen += 1;
+        paneEl.style.gridColumn = `${heroCol}`;
+        paneEl.style.gridRow = `${startRow} / ${endRow}`;
+      } else if (pane.tier === "tertiary") {
+        const tertCount = Math.max(1, counts.tertiary);
+        const span = Math.max(1, Math.floor(totalRowUnits / tertCount));
+        const startRow = tertSeen * span + 1;
+        const endRow = tertSeen === tertCount - 1 ? totalRowUnits + 1 : startRow + span;
+        tertSeen += 1;
+        paneEl.style.gridColumn = `${tertCol}`;
+        paneEl.style.gridRow = `${startRow} / ${endRow}`;
+      } else {
+        const secCount = Math.max(1, counts.secondary);
+        const span = Math.max(1, Math.floor(totalRowUnits / secCount));
+        const startRow = secSeen * span + 1;
+        const endRow = secSeen === secCount - 1 ? totalRowUnits + 1 : startRow + span;
+        secSeen += 1;
+        paneEl.style.gridColumn = `${secCol}`;
+        paneEl.style.gridRow = `${startRow} / ${endRow}`;
+      }
+    }
 
     paneEl.addEventListener("dragover", (e) => {
       e.preventDefault();
@@ -321,7 +569,8 @@ function renderGrid() {
 
     const badge = document.createElement("span");
     badge.className = "pane-badge";
-    badge.textContent = `Pane ${index + 1}`;
+    const tierTag = (pane.tier || "sec").slice(0, 4).toUpperCase();
+    badge.textContent = isHeroStack ? `Pane ${index + 1} · ${tierTag}` : `Pane ${index + 1}`;
     badge.title = "Drag onto another pane to swap windows";
     badge.draggable = true;
     badge.addEventListener("dragstart", () => { dragSourceIndex = index; });
@@ -358,7 +607,8 @@ function renderGrid() {
     removeFromLayoutBtn.title = "Remove from Layout (Keep Window Open)";
     removeFromLayoutBtn.onclick = async () => {
       const removedTabId = pane.tabId;
-      panes[index] = makeEmptyPane(index);
+      const keepTier = pane.tier;
+      panes[index] = makeEmptyPane(index, keepTier);
       renderGrid();
       if (removedTabId) {
         await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: removedTabId }).catch(() => {});
@@ -414,7 +664,7 @@ async function assignTabToPane(paneIndex, tab, { shouldTile = true } = {}) {
   if (idx == null || idx < 0) return false;
 
   while (panes.length <= idx) {
-    panes.push(makeEmptyPane(panes.length));
+    insertBalancedPane();
   }
 
   const targetPane = panes[idx];
@@ -462,8 +712,7 @@ async function handleAddAllFilteredTabs() {
 
     for (const tab of matches) {
       if (nextEmptyIdx < 0) {
-        nextEmptyIdx = panes.length;
-        panes.push(makeEmptyPane(nextEmptyIdx));
+        nextEmptyIdx = insertBalancedPane();
         paneCountChanged = true;
       }
 
@@ -613,9 +862,17 @@ function bindGlobalEvents() {
       val === "3x3" ? 9 :
       val === "hero-stack" ? 6 :
       (val === "1x2" || val === "2x1") ? 2 : 4;
+
+    const assignedTiers = getDefaultTiersForLayout(val, Math.max(panes.length, requiredCount));
+    panes = panes.map((pane, idx) => ({
+      ...pane,
+      id: idx,
+      tier: assignedTiers[idx] || "secondary"
+    }));
     while (panes.length < requiredCount) {
-      panes.push(makeEmptyPane(panes.length));
+      insertBalancedPane();
     }
+    reindexPanes();
     updatePromoteDropdowns();
     renderGrid();
     await syncTileWindows({ raisePaneWindows: true });
@@ -628,9 +885,7 @@ function bindGlobalEvents() {
   }
 
   document.getElementById("btn-add-pane").onclick = async () => {
-    panes.push(makeEmptyPane(panes.length));
-    gridContainer.style.gridTemplateColumns = `repeat(${Math.ceil(Math.sqrt(panes.length))}, 1fr)`;
-    gridContainer.style.gridTemplateRows = "";
+    insertBalancedPane();
     updatePromoteDropdowns();
     renderGrid();
     await syncTileWindows();
@@ -638,13 +893,13 @@ function bindGlobalEvents() {
 
   document.getElementById("btn-remove-pane").onclick = async () => {
     if (panes.length > 1) {
-      const removed = panes.pop();
+      const removed = removeBalancedPane();
       updatePromoteDropdowns();
       renderGrid();
       if (removed?.tabId) {
         await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: removed.tabId }).catch(() => {});
       }
-      await syncTileWindows();
+      await syncTileWindows({ reflowOverride: true, raisePaneWindows: true });
     }
   };
 
@@ -663,9 +918,10 @@ function bindGlobalEvents() {
     const restored = await api.runtime.sendMessage({ type: "RESTORE_LAYOUT" }).catch(() => null);
     if (!restored?.ok) return;
     panes.forEach((pane, idx) => {
-      panes[idx] = makeEmptyPane(idx);
+      panes[idx] = makeEmptyPane(idx, pane.tier);
     });
     renderGrid();
+    await notifyActiveLayoutTabs();
   };
 
   document.getElementById("btn-close-modal").onclick = () => modal.close();
