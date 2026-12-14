@@ -381,8 +381,18 @@
       document.documentElement.appendChild(hud);
     }
 
-    const muted = Boolean(desiredMuted);
-    const vol = muted ? 0 : (typeof desiredVolume === "number" ? desiredVolume : 1);
+    const activeVideo = videoEl || findLargestVideo();
+    const playerMuted = activeVideo
+      ? Boolean(activeVideo.muted || activeVideo.volume === 0)
+      : Boolean(desiredMuted);
+    const playerVol = activeVideo
+      ? (playerMuted ? 0 : activeVideo.volume)
+      : (Boolean(desiredMuted) ? 0 : (typeof desiredVolume === "number" ? desiredVolume : 1));
+    desiredMuted = playerMuted;
+    desiredVolume = playerMuted ? 0 : (playerVol > 0 ? playerVol : 1);
+
+    const muted = playerMuted;
+    const vol = playerVol;
 
     hud.textContent = "";
 
@@ -563,6 +573,31 @@
         scrubber.title = hasDuration
           ? `${Math.floor(videoEl.currentTime)} / ${Math.floor(duration)} seconds`
           : "Seeking unavailable";
+
+        const realMuted = Boolean(videoEl.muted || videoEl.volume === 0);
+        const realVol = realMuted ? 0 : videoEl.volume;
+        desiredMuted = realMuted;
+        desiredVolume = realMuted ? 0 : (realVol > 0 ? realVol : 1);
+        muteBtn.textContent = realMuted ? "🔇" : "🔊";
+        if (document.activeElement !== slider) {
+          slider.value = String(realVol);
+        }
+      };
+      const updateVolumeControlsOnly = () => {
+        const realMuted = Boolean(videoEl.muted || videoEl.volume === 0);
+        const realVol = realMuted ? 0 : videoEl.volume;
+        desiredMuted = realMuted;
+        desiredVolume = realMuted ? 0 : (realVol > 0 ? realVol : 1);
+        muteBtn.textContent = realMuted ? "🔇" : "🔊";
+        if (document.activeElement !== slider) {
+          slider.value = String(realVol);
+        }
+        api.runtime.sendMessage({
+          type: "WINDOW_AUDIO_CHANGED",
+          paneIndex: overlayConfig.paneIndex,
+          muted: realMuted,
+          volume: realVol
+        }).catch(() => {});
       };
       const eventNames = ["timeupdate", "durationchange", "loadedmetadata", "play", "pause", "ended", "emptied"];
       const listeners = eventNames.map((eventName) => {
@@ -570,6 +605,8 @@
         videoEl.addEventListener(eventName, listener);
         return [eventName, listener];
       });
+      listeners.push(["volumechange", updateVolumeControlsOnly]);
+      videoEl.addEventListener("volumechange", updateVolumeControlsOnly);
       playbackBindings = { video: videoEl, listeners };
       updatePlaybackControls();
     } else {

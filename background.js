@@ -1324,7 +1324,13 @@ api.runtime.onMessage.addListener((msg, sender) => {
         volume: nextVolume
       });
 
-      await api.tabs.update(msg.tabId, { muted }).catch(() => {});
+      if (!muted) {
+        const tabInfo = await api.tabs.get(msg.tabId).catch(() => null);
+        if (tabInfo?.mutedInfo?.muted) {
+          await api.tabs.update(msg.tabId, { muted: false }).catch(() => {});
+        }
+      }
+
       await ensureContentScript(msg.tabId, true);
 
       await api.tabs.sendMessage(msg.tabId, {
@@ -1357,11 +1363,6 @@ api.runtime.onMessage.addListener((msg, sender) => {
           },
           args: [muted, nextVolume]
         }).catch(() => {});
-      }
-
-      const tabAfter = await api.tabs.get(msg.tabId).catch(() => null);
-      if (tabAfter && Boolean(tabAfter.mutedInfo?.muted) !== muted) {
-        await api.tabs.update(msg.tabId, { muted }).catch(() => {});
       }
 
       return { ok: true };
