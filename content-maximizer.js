@@ -22,18 +22,29 @@
   };
 
   
+  const CLICK_SUPPRESS_MS = 2500;
+  let hudSuppressedUntil = 0;
+
   if (!globalThis.__VW_HUD_WAKE_BOUND__) {
     globalThis.__VW_HUD_WAKE_BOUND__ = true;
     window.addEventListener("pointermove", () => {
-      if (isInActiveLayout || isPaneMaximized) {
-        scheduleHudAutoHide();
-      }
+      if (Date.now() < hudSuppressedUntil) return;
+      scheduleHudAutoHide();
     }, { passive: true });
     window.addEventListener("pointerenter", () => {
-      if (isInActiveLayout || isPaneMaximized) {
-        scheduleHudAutoHide();
-      }
+      hudSuppressedUntil = 0;
+      scheduleHudAutoHide();
     }, { passive: true });
+    window.addEventListener("pointerleave", () => {
+      hudSuppressedUntil = 0;
+    }, { passive: true });
+    window.addEventListener("pointerdown", (e) => {
+      if (e.target?.closest?.(`#${HUD_ID}`)) return;
+      const hudEl = document.getElementById(HUD_ID);
+      if (hudEl && hudEl.style.opacity === "0") {
+        hudSuppressedUntil = Date.now() + CLICK_SUPPRESS_MS;
+      }
+    }, { passive: true, capture: true });
   }
 
   const STYLE_ID = "vw-max-style";
@@ -350,6 +361,10 @@
       clearTimeout(hudHideTimer);
       hudHideTimer = null;
     }
+    if (Date.now() < hudSuppressedUntil) {
+      setHudVisible(false);
+      return;
+    }
     setHudVisible(true);
     hudHideTimer = setTimeout(() => {
       hudHideTimer = null;
@@ -375,6 +390,16 @@
     const vol = muted ? 0 : (typeof desiredVolume === "number" ? desiredVolume : 1);
 
     hud.textContent = "";
+    hud.addEventListener("pointerenter", () => {
+      if (hudHideTimer) {
+        clearTimeout(hudHideTimer);
+        hudHideTimer = null;
+      }
+      setHudVisible(true);
+    });
+    hud.addEventListener("pointerleave", () => {
+      scheduleHudAutoHide(1000);
+    });
     scheduleHudAutoHide();
 
     const left = document.createElement("div");
@@ -443,7 +468,21 @@
       }).catch(() => {});
     });
 
-    left.append(maxToggleBtn, tileBtn);
+    const hudReloadBtn = document.createElement("button");
+    hudReloadBtn.type = "button";
+    hudReloadBtn.className = "vw-btn";
+    hudReloadBtn.textContent = "↻";
+    hudReloadBtn.title = "Reload Tab & Re-inject Overlay";
+    hudReloadBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      api.runtime.sendMessage({
+        type: "RELOAD_PANE_TAB",
+        tabId: overlayConfig.tabId ?? null,
+        paneIndex: overlayConfig.paneIndex
+      }).catch(() => {});
+    });
+
+    left.append(maxToggleBtn, tileBtn, hudReloadBtn);
 
     const right = document.createElement("div");
     right.className = "vw-row";
@@ -498,8 +537,15 @@
       const updatePlaybackControls = () => {
         const duration = videoEl.duration;
         const hasDuration = Number.isFinite(duration) && duration > 0;
-        playButton.textContent = videoEl.paused || videoEl.ended ? "▶" : "⏸";
-        playButton.title = videoEl.paused || videoEl.ended ? "Play" : "Pause";
+        const nowPaused = Boolean(videoEl.paused || videoEl.ended);
+        playButton.textContent = nowPaused ? "▶" : "⏸";
+        playButton.title = nowPaused ? "Play" : "Pause";
+        api.runtime.sendMessage({
+          type: "WINDOW_PLAYBACK_CHANGED",
+          tabId: overlayConfig.tabId ?? null,
+          paneIndex: overlayConfig.paneIndex,
+          paused: nowPaused
+        }).catch(() => {});
         scrubber.disabled = !hasDuration;
         scrubber.value = hasDuration
           ? String(Math.round((videoEl.currentTime / duration) * 1000))
@@ -570,17 +616,20 @@
           volume: v.volume
         });
       }
+      const wasPlaying = !v.paused && !v.ended;
       if (isMuted) {
         v.muted = true;
-        v.defaultMuted = true;
         v.volume = 0;
       } else {
         v.muted = false;
-        v.defaultMuted = false;
         if (typeof volume === "number" && !Number.isNaN(volume)) {
           v.volume = Math.max(0, Math.min(1, volume));
         }
         if (v.volume === 0) v.volume = 1;
+      }
+      if (wasPlaying && v.paused) {
+        const p = v.play();
+        if (p && typeof p.catch === "function") p.catch(() => {});
       }
     }
   }
@@ -648,6 +697,24 @@
     if (msg.type === "PING") {
       return Promise.resolve({ ok: true });
     }
+    if (msg.type === "REPAINT_VIDEO") {
+      const v = findLargestVideo();
+      if (v) {
+        try {
+          v.style.setProperty("opacity", "0.999", "important");
+          requestAnimationFrame(() => {
+            try {
+              v.style.setProperty("opacity", "1", "important");
+              if (!v.paused && v.readyState >= 2) {
+                const p = v.play();
+                if (p && typeof p.catch === "function") p.catch(() => {});
+              }
+            } catch (_) {}
+          });
+        } catch (_) {}
+      }
+      return Promise.resolve({ ok: true });
+    }
     if (msg.type === "CHECK_VIDEO") {
       const count = document.querySelectorAll("video, video#chat-player_html5_api, .vjs-tech").length;
       return Promise.resolve({ hasVideo: count > 0, videoCount: count });
@@ -660,6 +727,7 @@
           ? msg.overlay.volume
           : (nextMuted ? 0 : 1);
         overlayConfig = {
+          tabId: msg.overlay.tabId ?? overlayConfig.tabId ?? null,
           paneIndex: msg.overlay.paneIndex ?? 0,
           promoteTargets: Array.isArray(msg.overlay.promoteTargets) ? msg.overlay.promoteTargets : [0, 1, 2],
           paneCount: msg.overlay.paneCount ?? 6,
@@ -699,11 +767,16 @@
     if (msg.type === "TOGGLE_PLAY_PAUSE") {
       const video = findLargestVideo() || document.querySelector("video");
       if (video) {
-        if (video.paused) {
+        const shouldPause = msg.action === "pause"
+          ? true
+          : msg.action === "play"
+            ? false
+            : !video.paused;
+        if (shouldPause) {
+          video.pause();
+        } else {
           const p = video.play();
           if (p && typeof p.catch === "function") p.catch(() => {});
-        } else {
-          video.pause();
         }
       }
       return Promise.resolve({ ok: true });

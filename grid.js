@@ -351,7 +351,7 @@ async function flushPendingCommands() {
   for (const cmd of commands) {
     if (cmd.type === "ADD_TAB_TO_LAYOUT") {
       await applyAddTabCommand(cmd);
-    } else if (cmd.type === "LAYOUT_WINDOW_CLOSED") {
+    } else if (cmd.type === "LAYOUT_TAB_CLOSED" || cmd.type === "LAYOUT_WINDOW_CLOSED") {
       handleControllerMessages(cmd);
     }
   }
@@ -365,6 +365,17 @@ function handleControllerMessages(msg) {
     const dstIdx = msg.targetPaneIndex;
     if (srcIdx >= 0 && dstIdx >= 0 && srcIdx < panes.length && dstIdx < panes.length && srcIdx !== dstIdx) {
       swapPanes(srcIdx, dstIdx, dstIdx);
+    }
+  } else if (msg.type === "WINDOW_PLAYBACK_CHANGED") {
+    const idx = (msg.sourceTabId ?? msg.tabId) != null
+      ? panes.findIndex((p) => p.tabId === (msg.sourceTabId ?? msg.tabId))
+      : msg.paneIndex;
+    if (idx >= 0 && panes[idx]) {
+      const nextPaused = Boolean(msg.paused);
+      if (panes[idx].paused !== nextPaused) {
+        panes[idx].paused = nextPaused;
+        renderGrid();
+      }
     }
   } else if (msg.type === "WINDOW_AUDIO_CHANGED") {
     const idx = msg.sourceTabId != null
@@ -381,6 +392,17 @@ function handleControllerMessages(msg) {
     syncTileWindows({ forceRefreshWindows: true });
   } else if (msg.type === "ADD_TAB_TO_LAYOUT") {
     applyAddTabCommand(msg);
+  } else if (msg.type === "LAYOUT_TAB_CLOSED") {
+    const paneIndex = panes.findIndex((pane) => pane.tabId === msg.tabId);
+    if (paneIndex >= 0) {
+      const tier = panes[paneIndex].tier;
+      panes[paneIndex] = makeEmptyPane(paneIndex, tier);
+      if (soloPaneIndex === paneIndex) {
+        soloPaneIndex = null;
+        preSoloMuteSnapshot = null;
+      }
+      renderGrid();
+    }
   } else if (msg.type === "LAYOUT_WINDOW_CLOSED") {
     const paneIndex = panes.findIndex((pane) =>
       pane.windowId === msg.windowId && (msg.tabId == null || pane.tabId === msg.tabId)
@@ -680,6 +702,69 @@ function getRowRatioList(groupKey, count) {
   return Array.from({ length: Math.max(1, count) }, () => 1 / Math.max(1, count));
 }
 
+
+async function unassignPane(index) {
+  const pane = panes[index];
+  if (!pane) return;
+  const tabId = pane.tabId;
+  const tier = pane.tier;
+  if (soloPaneIndex === index) {
+    soloPaneIndex = null;
+    preSoloMuteSnapshot = null;
+  }
+  panes[index] = makeEmptyPane(index, tier);
+  renderGrid();
+  if (tabId) {
+    await api.runtime.sendMessage({ type: "UNASSIGN_TAB", tabId }).catch(() => {});
+  }
+  await notifyActiveLayoutTabs();
+}
+
+async function deletePaneAt(index) {
+  if (index < 0 || index >= panes.length) return;
+  const removedPane = panes[index];
+  const remaining = panes
+    .filter((_, idx) => idx !== index)
+    .map((p, idx) => ({ ...p, id: idx }));
+
+  let movedToFreePane = false;
+  if (removedPane?.tabId) {
+    const freeIdx = remaining.findIndex((p) => !p.tabId);
+    if (freeIdx >= 0) {
+      remaining[freeIdx] = {
+        ...remaining[freeIdx],
+        id: freeIdx,
+        tabId: removedPane.tabId,
+        windowId: removedPane.windowId ?? remaining[freeIdx].windowId ?? null,
+        title: removedPane.title,
+        url: removedPane.url,
+        muted: removedPane.muted,
+        volume: removedPane.volume,
+        paused: removedPane.paused,
+        maximized: removedPane.maximized
+      };
+      movedToFreePane = true;
+    } else {
+      await api.runtime.sendMessage({ type: "UNASSIGN_TAB", tabId: removedPane.tabId }).catch(() => {});
+    }
+  }
+
+  panes = remaining;
+  if (soloPaneIndex === index) {
+    soloPaneIndex = null;
+    preSoloMuteSnapshot = null;
+  } else if (typeof soloPaneIndex === "number" && soloPaneIndex > index) {
+    soloPaneIndex -= 1;
+  }
+
+  updatePromoteDropdowns();
+  renderGrid();
+  await notifyActiveLayoutTabs();
+  if (movedToFreePane || panes.some((p) => Boolean(p.tabId))) {
+    await syncTileWindows({ forceRefreshWindows: true });
+  }
+}
+
 function renderGrid() {
   gridContainer.innerHTML = "";
 
@@ -834,21 +919,58 @@ function renderGrid() {
     const actions = document.createElement("div");
     actions.className = "overlay-actions";
 
-    promoteTargets.forEach((targetIdx) => {
-      if (targetIdx < panes.length && targetIdx !== index) {
-        const pBtn = document.createElement("button");
-        pBtn.className = "btn-promote";
-        pBtn.textContent = `⇄ P${targetIdx + 1}`;
-        pBtn.title = `Promote & Swap with Pane ${targetIdx + 1} and Focus`;
-        pBtn.onclick = () => swapPanes(index, targetIdx, targetIdx);
-        actions.appendChild(pBtn);
-      }
-    });
-
     const pickBtn = document.createElement("button");
-    pickBtn.textContent = "📺 Tab";
+    pickBtn.textContent = "📺";
     pickBtn.title = "Assign Video Tab";
     pickBtn.onclick = () => openTabPicker(index);
+
+    const playPausePaneBtn = document.createElement("button");
+    const isPanePaused = Boolean(pane.paused);
+    playPausePaneBtn.textContent = isPanePaused ? "▶" : "⏸";
+    playPausePaneBtn.title = isPanePaused ? "Play Pane Video" : "Pause Pane Video";
+    playPausePaneBtn.disabled = !pane.tabId;
+    playPausePaneBtn.onclick = async () => {
+      if (!pane.tabId) return;
+      const nextPaused = !pane.paused;
+      pane.paused = nextPaused;
+      const action = nextPaused ? "pause" : "play";
+      playPausePaneBtn.textContent = nextPaused ? "▶" : "⏸";
+      playPausePaneBtn.title = nextPaused ? "Play Pane Video" : "Pause Pane Video";
+      await api.runtime.sendMessage({
+        type: "TOGGLE_PLAY_PAUSE_ALL",
+        tabIds: [pane.tabId],
+        action
+      }).catch(() => {});
+      renderGrid();
+    };
+
+    const maxPaneBtn = document.createElement("button");
+    const isPaneMax = Boolean(pane.maximized);
+    maxPaneBtn.textContent = isPaneMax ? "🗗" : "⛶";
+    maxPaneBtn.title = isPaneMax ? "Unmaximize Pane" : "Maximize Pane";
+    maxPaneBtn.disabled = !pane.tabId;
+    if (isPaneMax) {
+      maxPaneBtn.style.borderColor = "#38bdf8";
+      maxPaneBtn.style.background = "rgba(56, 189, 248, 0.22)";
+    }
+    maxPaneBtn.onclick = async () => {
+      if (!pane.tabId) return;
+      const nextMax = !pane.maximized;
+      pane.maximized = nextMax;
+      await api.runtime.sendMessage({
+        type: "SET_TAB_MAXIMIZED",
+        tabId: pane.tabId,
+        enabled: nextMax,
+        overlay: {
+          paneIndex: index,
+          promoteTargets,
+          paneCount: panes.length,
+          muted: Boolean(pane.muted),
+          volume: typeof pane.volume === "number" ? pane.volume : (pane.muted ? 0 : 1)
+        }
+      }).catch(() => {});
+      renderGrid();
+    };
 
     const mutePaneBtn = document.createElement("button");
     mutePaneBtn.textContent = pane.muted ? "🔇" : "🔊";
@@ -864,8 +986,6 @@ function renderGrid() {
       if (nextMuted) {
         pane.volume = 0;
       }
-      mutePaneBtn.textContent = pane.muted ? "🔇" : "🔊";
-      mutePaneBtn.title = pane.muted ? "Unmute Pane Audio" : "Mute Pane Audio";
       await api.runtime.sendMessage({
         type: "SET_TAB_MUTE",
         tabId: pane.tabId,
@@ -876,7 +996,7 @@ function renderGrid() {
 
     const soloPaneBtn = document.createElement("button");
     const isSoloed = soloPaneIndex === index;
-    soloPaneBtn.textContent = isSoloed ? "🎧 Solo On" : "🎧 Solo";
+    soloPaneBtn.textContent = isSoloed ? "🎧 On" : "🎧";
     soloPaneBtn.title = isSoloed
       ? "Exit Solo (Restore Previous Mute States)"
       : "Solo This Pane (Unmute This, Mute Others)";
@@ -887,78 +1007,86 @@ function renderGrid() {
     }
     soloPaneBtn.onclick = () => toggleSoloPane(index);
 
-    const playPauseBtn = document.createElement("button");
-    playPauseBtn.textContent = pane.paused ? "▶" : "⏸";
-    playPauseBtn.title = pane.paused ? "Play Pane Video" : "Pause Pane Video";
-    playPauseBtn.disabled = !pane.tabId;
-    playPauseBtn.onclick = () => {
-      if (!pane.tabId) return;
-      const action = pane.paused ? "play" : "pause";
-      pane.paused = !pane.paused;
-      playPauseBtn.textContent = pane.paused ? "▶" : "⏸";
-      playPauseBtn.title = pane.paused ? "Play Pane Video" : "Pause Pane Video";
-      api.runtime.sendMessage({
-        type: "TOGGLE_PLAY_PAUSE_ALL",
-        tabIds: [pane.tabId],
-        action
-      }).catch(() => {});
-    };
+    const moreWrap = document.createElement("div");
+    moreWrap.style.position = "relative";
+    moreWrap.style.display = "inline-block";
 
-    const maxPaneBtn = document.createElement("button");
-    maxPaneBtn.textContent = pane.maximized ? "🗗" : "⛶";
-    maxPaneBtn.title = pane.maximized ? "Unmaximize Pane" : "Maximize Pane";
-    maxPaneBtn.disabled = !pane.tabId;
-    maxPaneBtn.onclick = async () => {
-      if (!pane.tabId) return;
-      const nextMax = !pane.maximized;
-      pane.maximized = nextMax;
-      maxPaneBtn.textContent = nextMax ? "🗗" : "⛶";
-      maxPaneBtn.title = nextMax ? "Unmaximize Pane" : "Maximize Pane";
-      await api.runtime.sendMessage({
-        type: "SET_TAB_MAXIMIZED",
-        tabId: pane.tabId,
-        enabled: nextMax,
-        overlay: {
-          paneIndex: index,
-          promoteTargets,
-          paneCount: panes.length,
-          muted: Boolean(pane.muted),
-          volume: typeof pane.volume === "number" ? pane.volume : (pane.muted ? 0 : 1)
-        }
-      }).catch(() => {});
-    };
+    const moreBtn = document.createElement("button");
+    moreBtn.textContent = "⋯";
+    moreBtn.title = "Swap / Reload / Remove Pane";
+
+    const moreMenu = document.createElement("div");
+    moreMenu.className = "pane-more-menu";
+    moreMenu.style.display = "none";
+    moreMenu.style.position = "absolute";
+    moreMenu.style.right = "0";
+    moreMenu.style.top = "100%";
+    moreMenu.style.marginTop = "4px";
+    moreMenu.style.zIndex = "50";
+    moreMenu.style.background = "#18181b";
+    moreMenu.style.border = "1px solid rgba(255,255,255,0.18)";
+    moreMenu.style.borderRadius = "6px";
+    moreMenu.style.padding = "4px";
+    moreMenu.style.flexDirection = "column";
+    moreMenu.style.gap = "2px";
+    moreMenu.style.minWidth = "130px";
+
+    promoteTargets.forEach((targetIdx) => {
+      if (targetIdx < panes.length && targetIdx !== index) {
+        const pBtn = document.createElement("button");
+        pBtn.className = "btn-promote";
+        pBtn.textContent = `⇄ Swap P${targetIdx + 1}`;
+        pBtn.onclick = () => {
+          moreMenu.style.display = "none";
+          swapPanes(index, targetIdx, targetIdx);
+        };
+        moreMenu.appendChild(pBtn);
+      }
+    });
 
     const reloadBtn = document.createElement("button");
-    reloadBtn.textContent = "🔄";
-    reloadBtn.title = "Reload Video Tab";
+    reloadBtn.textContent = "↻ Reload Tab";
+    reloadBtn.disabled = !pane.tabId;
     reloadBtn.onclick = () => {
-      if (!pane.tabId) return;
-      api.runtime.sendMessage({ type: "RELOAD_TAB", tabId: pane.tabId }).catch(() => {});
+      moreMenu.style.display = "none";
+      if (pane.tabId) api.tabs.reload(pane.tabId).catch(() => {});
     };
 
     const removeFromLayoutBtn = document.createElement("button");
-    removeFromLayoutBtn.textContent = "✕";
-    removeFromLayoutBtn.title = "Clear Tab from Pane (Keep Pane Slot)";
-    removeFromLayoutBtn.onclick = async () => {
-      const removedTabId = pane.tabId;
-      const keepTier = pane.tier;
-      panes[index] = makeEmptyPane(index, keepTier);
-      renderGrid();
-      if (removedTabId) {
-        await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: removedTabId }).catch(() => {});
-      }
-      await notifyActiveLayoutTabs();
-      await syncTileWindows({ raisePaneWindows: true });
+    removeFromLayoutBtn.textContent = "⏏ Unassign Tab";
+    removeFromLayoutBtn.disabled = !pane.tabId;
+    removeFromLayoutBtn.onclick = () => {
+      moreMenu.style.display = "none";
+      unassignPane(index);
     };
 
     const deletePaneBtn = document.createElement("button");
-    deletePaneBtn.className = "btn-delete-pane";
-    deletePaneBtn.textContent = "− Pane";
-    deletePaneBtn.title = "Remove This Pane from Layout";
-    deletePaneBtn.disabled = panes.length <= 1;
-    deletePaneBtn.onclick = () => removePaneAtIndex(index);
+    deletePaneBtn.textContent = "✕ Delete Pane";
+    deletePaneBtn.onclick = () => {
+      moreMenu.style.display = "none";
+      deletePaneAt(index);
+    };
 
-    actions.append(pickBtn, mutePaneBtn, soloPaneBtn, reloadBtn, removeFromLayoutBtn, deletePaneBtn);
+    moreMenu.append(reloadBtn, removeFromLayoutBtn, deletePaneBtn);
+
+    moreBtn.onclick = (e) => {
+      e.stopPropagation();
+      const isOpen = moreMenu.style.display === "flex";
+      document.querySelectorAll(".pane-more-menu").forEach((m) => { m.style.display = "none"; });
+      moreMenu.style.display = isOpen ? "none" : "flex";
+    };
+
+    moreWrap.append(moreBtn, moreMenu);
+    const reloadPaneBtn = document.createElement("button");
+    reloadPaneBtn.textContent = "↻";
+    reloadPaneBtn.title = "Reload Pane & Re-inject Overlay";
+    reloadPaneBtn.disabled = !pane.tabId;
+    reloadPaneBtn.onclick = async () => {
+      if (!pane.tabId) return;
+      await api.runtime.sendMessage({ type: "RELOAD_PANE_TAB", tabId: pane.tabId }).catch(() => {});
+    };
+
+    actions.append(pickBtn, playPausePaneBtn, maxPaneBtn, mutePaneBtn, soloPaneBtn, reloadPaneBtn, moreWrap);
     header.append(badge, actions);
     paneEl.appendChild(header);
 
@@ -1504,8 +1632,7 @@ function bindGlobalEvents() {
   };
 
   document.getElementById("btn-unload-all").onclick = async () => {
-    const restored = await api.runtime.sendMessage({ type: "RESTORE_LAYOUT" }).catch(() => null);
-    if (!restored?.ok) return;
+    await api.runtime.sendMessage({ type: "RESTORE_LAYOUT" }).catch(() => null);
     panes.forEach((pane, idx) => {
       panes[idx] = makeEmptyPane(idx, pane.tier);
     });
