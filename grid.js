@@ -366,6 +366,13 @@ function handleControllerMessages(msg) {
     if (srcIdx >= 0 && dstIdx >= 0 && srcIdx < panes.length && dstIdx < panes.length && srcIdx !== dstIdx) {
       swapPanes(srcIdx, dstIdx, dstIdx);
     }
+  } else if (msg.type === "SOLO_PANE_FROM_WINDOW") {
+    const srcIdx = (msg.sourceTabId ?? msg.tabId) != null
+      ? panes.findIndex((p) => p.tabId === (msg.sourceTabId ?? msg.tabId))
+      : msg.sourcePaneIndex;
+    if (srcIdx >= 0 && srcIdx < panes.length) {
+      void toggleSoloPane(srcIdx);
+    }
   } else if (msg.type === "WINDOW_PLAYBACK_CHANGED") {
     const idx = (msg.sourceTabId ?? msg.tabId) != null
       ? panes.findIndex((p) => p.tabId === (msg.sourceTabId ?? msg.tabId))
@@ -989,7 +996,8 @@ function renderGrid() {
       await api.runtime.sendMessage({
         type: "SET_TAB_MUTE",
         tabId: pane.tabId,
-        muted: nextMuted
+        muted: nextMuted,
+        volume: pane.volume
       }).catch(() => {});
       renderGrid();
     };
@@ -1007,13 +1015,32 @@ function renderGrid() {
     }
     soloPaneBtn.onclick = () => toggleSoloPane(index);
 
+    const priorityPromoteBtns = [];
+    promoteTargets.forEach((targetIdx) => {
+      if (targetIdx < panes.length && targetIdx !== index) {
+        const pBtn = document.createElement("button");
+        pBtn.className = "btn-promote btn-promote-priority";
+        pBtn.textContent = `⇄ P${targetIdx + 1}`;
+        pBtn.title = `Promote / Swap Pane ${index + 1} with Pane ${targetIdx + 1}`;
+        pBtn.disabled = !pane.tabId;
+        pBtn.style.borderColor = "rgba(56, 189, 248, 0.55)";
+        pBtn.style.background = "rgba(56, 189, 248, 0.14)";
+        pBtn.style.color = "#e0f2fe";
+        pBtn.style.fontWeight = "600";
+        pBtn.onclick = () => {
+          swapPanes(index, targetIdx, targetIdx);
+        };
+        priorityPromoteBtns.push(pBtn);
+      }
+    });
+
     const moreWrap = document.createElement("div");
     moreWrap.style.position = "relative";
     moreWrap.style.display = "inline-block";
 
     const moreBtn = document.createElement("button");
     moreBtn.textContent = "⋯";
-    moreBtn.title = "Swap / Reload / Remove Pane";
+    moreBtn.title = "Reload / Unassign / Remove Pane";
 
     const moreMenu = document.createElement("div");
     moreMenu.className = "pane-more-menu";
@@ -1030,19 +1057,6 @@ function renderGrid() {
     moreMenu.style.flexDirection = "column";
     moreMenu.style.gap = "2px";
     moreMenu.style.minWidth = "130px";
-
-    promoteTargets.forEach((targetIdx) => {
-      if (targetIdx < panes.length && targetIdx !== index) {
-        const pBtn = document.createElement("button");
-        pBtn.className = "btn-promote";
-        pBtn.textContent = `⇄ Swap P${targetIdx + 1}`;
-        pBtn.onclick = () => {
-          moreMenu.style.display = "none";
-          swapPanes(index, targetIdx, targetIdx);
-        };
-        moreMenu.appendChild(pBtn);
-      }
-    });
 
     const reloadBtn = document.createElement("button");
     reloadBtn.textContent = "↻ Reload Tab";
@@ -1086,7 +1100,7 @@ function renderGrid() {
       await api.runtime.sendMessage({ type: "RELOAD_PANE_TAB", tabId: pane.tabId }).catch(() => {});
     };
 
-    actions.append(pickBtn, playPausePaneBtn, maxPaneBtn, mutePaneBtn, soloPaneBtn, reloadPaneBtn, moreWrap);
+    actions.append(...priorityPromoteBtns, pickBtn, playPausePaneBtn, maxPaneBtn, mutePaneBtn, soloPaneBtn, reloadPaneBtn, moreWrap);
     header.append(badge, actions);
     paneEl.appendChild(header);
 

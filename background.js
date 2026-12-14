@@ -1208,6 +1208,7 @@ api.runtime.onMessage.addListener((msg, sender) => {
 
   if (
     msg.type === "PROMOTE_FROM_WINDOW" ||
+    msg.type === "SOLO_PANE_FROM_WINDOW" ||
     msg.type === "WINDOW_AUDIO_CHANGED" ||
     msg.type === "TILE_WINDOWS_FROM_WINDOW"
   ) {
@@ -1314,31 +1315,39 @@ api.runtime.onMessage.addListener((msg, sender) => {
     return (async () => {
       const muted = Boolean(msg.muted);
       const prev = activePaneOverlays.get(msg.tabId) || {};
+      const nextVolume = typeof msg.volume === "number"
+        ? (muted ? 0 : Math.max(0.05, Math.min(1, msg.volume)))
+        : (muted ? 0 : (prev.volume > 0 ? prev.volume : 1));
       activePaneOverlays.set(msg.tabId, {
         ...prev,
         muted,
-        volume: muted ? 0 : (prev.volume > 0 ? prev.volume : 1)
+        volume: nextVolume
       });
 
+      await api.tabs.update(msg.tabId, { muted }).catch(() => {});
       await ensureContentScript(msg.tabId, true);
 
       await api.tabs.sendMessage(msg.tabId, {
         type: "SET_MUTE",
-        muted
+        muted,
+        volume: nextVolume
       }).catch(() => {});
 
-      await api.tabs.update(msg.tabId, { muted }).catch(() => {});
       if (api.scripting?.executeScript) {
         await api.scripting.executeScript({
           target: { tabId: msg.tabId, allFrames: true },
-          func: (shouldMute) => {
-            const videos = document.querySelectorAll("video, video#chat-player_html5_api, .vjs-tech");
-            for (const v of videos) {
-              if (v.tagName !== "VIDEO") continue;
-              const wasPlaying = !v.paused && !v.ended;
+          func: (shouldMute, targetVol) => {
+            const mediaEls = document.querySelectorAll("video, audio, video#chat-player_html5_api, .vjs-tech");
+            for (const v of mediaEls) {
+              if (v.tagName !== "VIDEO" && v.tagName !== "AUDIO") continue;
+              const wasPlaying = v.tagName === "VIDEO" && !v.paused && !v.ended;
               v.muted = shouldMute;
-              if (!shouldMute && v.volume === 0) {
-                v.volume = 1;
+              if (!shouldMute) {
+                if (typeof targetVol === "number" && targetVol > 0) {
+                  v.volume = Math.max(0, Math.min(1, targetVol));
+                } else if (v.volume === 0) {
+                  v.volume = 1;
+                }
               }
               if (wasPlaying && v.paused) {
                 const p = v.play();
@@ -1346,8 +1355,13 @@ api.runtime.onMessage.addListener((msg, sender) => {
               }
             }
           },
-          args: [muted]
+          args: [muted, nextVolume]
         }).catch(() => {});
+      }
+
+      const tabAfter = await api.tabs.get(msg.tabId).catch(() => null);
+      if (tabAfter && Boolean(tabAfter.mutedInfo?.muted) !== muted) {
+        await api.tabs.update(msg.tabId, { muted }).catch(() => {});
       }
 
       return { ok: true };

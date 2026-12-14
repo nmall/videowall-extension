@@ -504,6 +504,32 @@
       } catch (_) {}
     });
 
+    let isSoloActive = false;
+    const hudSoloBtn = document.createElement("button");
+    hudSoloBtn.type = "button";
+    hudSoloBtn.className = "vw-btn";
+    hudSoloBtn.textContent = "🎧";
+    hudSoloBtn.title = "Solo This Pane (Unmute This, Mute Others)";
+    hudSoloBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      isSoloActive = !isSoloActive;
+      hudSoloBtn.textContent = isSoloActive ? "🎧 On" : "🎧";
+      hudSoloBtn.title = isSoloActive
+        ? "Exit Solo (Restore Previous Mute States)"
+        : "Solo This Pane (Unmute This, Mute Others)";
+      if (isSoloActive) {
+        desiredMuted = false;
+        if (!desiredVolume || desiredVolume <= 0) desiredVolume = 1;
+        applyAudio(false, desiredVolume);
+        renderHud(videoEl);
+      }
+      api.runtime.sendMessage({
+        type: "SOLO_PANE_FROM_WINDOW",
+        tabId: overlayConfig.tabId ?? null,
+        sourcePaneIndex: overlayConfig.paneIndex
+      }).catch(() => {});
+    });
+
     const muteBtn = document.createElement("button");
     muteBtn.type = "button";
     muteBtn.className = "vw-btn";
@@ -584,7 +610,7 @@
       }).catch(() => {});
     });
 
-    right.append(playButton, scrubber, muteBtn, slider);
+    right.append(playButton, scrubber, muteBtn, slider, hudSoloBtn);
     hud.append(left, right);
   }
 
@@ -768,8 +794,15 @@
 
     if (msg.type === "SET_MUTE") {
       desiredMuted = Boolean(msg.muted);
-      if (!desiredMuted && (desiredVolume === null || desiredVolume === 0)) desiredVolume = 1;
-      if (desiredMuted) desiredVolume = 0;
+      if (!desiredMuted) {
+        if (typeof msg.volume === "number" && msg.volume > 0) {
+          desiredVolume = Math.max(0.05, Math.min(1, msg.volume));
+        } else if (desiredVolume === null || desiredVolume === 0) {
+          desiredVolume = 1;
+        }
+      } else {
+        desiredVolume = 0;
+      }
       applyAudio(desiredMuted, desiredVolume);
       renderHud(findLargestVideo());
       return Promise.resolve({ ok: true });
