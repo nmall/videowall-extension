@@ -22,29 +22,23 @@
   };
 
   
-  const CLICK_SUPPRESS_MS = 2500;
+  const HUD_VISIBLE_MS = 5000;
+  const HUD_COOLDOWN_MS = 30000;
   let hudSuppressedUntil = 0;
+
+  function triggerHudHoverWake() {
+    if (!isInActiveLayout && !isPaneMaximized) return;
+    if (Date.now() < hudSuppressedUntil) {
+      setHudVisible(false);
+      return;
+    }
+    scheduleHudAutoHide(HUD_VISIBLE_MS);
+  }
 
   if (!globalThis.__VW_HUD_WAKE_BOUND__) {
     globalThis.__VW_HUD_WAKE_BOUND__ = true;
-    window.addEventListener("pointermove", () => {
-      if (Date.now() < hudSuppressedUntil) return;
-      scheduleHudAutoHide();
-    }, { passive: true });
-    window.addEventListener("pointerenter", () => {
-      hudSuppressedUntil = 0;
-      scheduleHudAutoHide();
-    }, { passive: true });
-    window.addEventListener("pointerleave", () => {
-      hudSuppressedUntil = 0;
-    }, { passive: true });
-    window.addEventListener("pointerdown", (e) => {
-      if (e.target?.closest?.(`#${HUD_ID}`)) return;
-      const hudEl = document.getElementById(HUD_ID);
-      if (hudEl && hudEl.style.opacity === "0") {
-        hudSuppressedUntil = Date.now() + CLICK_SUPPRESS_MS;
-      }
-    }, { passive: true, capture: true });
+    window.addEventListener("pointermove", triggerHudHoverWake, { passive: true });
+    window.addEventListener("pointerenter", triggerHudHoverWake, { passive: true });
   }
 
   const STYLE_ID = "vw-max-style";
@@ -356,7 +350,7 @@
     }
   }
 
-  function scheduleHudAutoHide(delayMs = 1500) {
+  function scheduleHudAutoHide(delayMs = HUD_VISIBLE_MS) {
     if (hudHideTimer) {
       clearTimeout(hudHideTimer);
       hudHideTimer = null;
@@ -368,6 +362,7 @@
     setHudVisible(true);
     hudHideTimer = setTimeout(() => {
       hudHideTimer = null;
+      hudSuppressedUntil = Date.now() + HUD_COOLDOWN_MS;
       setHudVisible(false);
     }, delayMs);
   }
@@ -390,17 +385,6 @@
     const vol = muted ? 0 : (typeof desiredVolume === "number" ? desiredVolume : 1);
 
     hud.textContent = "";
-    hud.addEventListener("pointerenter", () => {
-      if (hudHideTimer) {
-        clearTimeout(hudHideTimer);
-        hudHideTimer = null;
-      }
-      setHudVisible(true);
-    });
-    hud.addEventListener("pointerleave", () => {
-      scheduleHudAutoHide(1000);
-    });
-    scheduleHudAutoHide();
 
     const left = document.createElement("div");
     left.className = "vw-row";
