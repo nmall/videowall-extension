@@ -43,9 +43,53 @@ async function getCachedNormalWindows(forceRefresh = false) {
   return windowCache.windows.map((w) => ({ ...w }));
 }
 
+
+const SNAPSHOT_STORAGE_KEY = "videowall.restoreSnapshots.v1";
+
+function serializeRestoreState() {
+  return {
+    tabSnapshots: Array.from(layoutTabSnapshots.entries()),
+    windowSnapshots: Array.from(layoutWindowSnapshots.entries()),
+    windowToPane: Array.from(layoutWindowToPane.entries()),
+    activeLayoutTabs: Array.from(activeLayoutTabIds)
+  };
+}
+
+async function persistRestoreState() {
+  if (!api.storage?.local) return;
+  try {
+    await api.storage.local.set({ [SNAPSHOT_STORAGE_KEY]: serializeRestoreState() });
+  } catch (_) {}
+}
+
+async function hydrateRestoreStateIfNeeded() {
+  if (layoutTabSnapshots.size > 0 || layoutWindowSnapshots.size > 0) return;
+  if (!api.storage?.local) return;
+  try {
+    const stored = await api.storage.local.get(SNAPSHOT_STORAGE_KEY);
+    const data = stored?.[SNAPSHOT_STORAGE_KEY];
+    if (!data) return;
+    if (Array.isArray(data.tabSnapshots)) {
+      layoutTabSnapshots = new Map(data.tabSnapshots);
+    }
+    if (Array.isArray(data.windowSnapshots)) {
+      layoutWindowSnapshots = new Map(data.windowSnapshots);
+    }
+    if (Array.isArray(data.windowToPane)) {
+      layoutWindowToPane = new Map(data.windowToPane);
+    }
+    if (Array.isArray(data.activeLayoutTabs)) {
+      activeLayoutTabIds = new Set(data.activeLayoutTabs);
+    }
+  } catch (_) {}
+}
+
 async function captureLayoutSnapshot(tabInfo) {
+  await hydrateRestoreStateIfNeeded();
   if (!tabInfo?.id || layoutTabSnapshots.has(tabInfo.id)) return;
   const winId = tabInfo.windowId;
+  // Never snapshot a pane popup window as an "original" window if we already manage it as a layout pane
+  if (layoutWindowToPane.has(winId)) return;
   let windowSnapshot = layoutWindowSnapshots.get(winId);
   if (!windowSnapshot && winId != null) {
     const [winInfo, windowTabs] = await Promise.all([
@@ -78,6 +122,7 @@ async function captureLayoutSnapshot(tabInfo) {
     active: Boolean(tabInfo.active),
     pinned: Boolean(tabInfo.pinned)
   });
+  await persistRestoreState();
 }
 
 async function restoreLayoutState() {
@@ -85,6 +130,7 @@ async function restoreLayoutState() {
     console.error("[VideoWall] recovering tile queue before restore", error);
   }).then(async () => {
     isRestoringLayout = true;
+    await hydrateRestoreStateIfNeeded();
     const tabSnapshots = Array.from(layoutTabSnapshots.entries());
     const paneWindowIds = Array.from(layoutWindowToPane.keys()).filter((id) => id != null);
     const windowIds = new Map();
@@ -95,6 +141,13 @@ async function restoreLayoutState() {
     }
 
     try {
+      const liveTabIds = new Set(
+        [
+          ...tabSnapshots.map(([id]) => id),
+          ...Array.from(activeLayoutTabIds)
+        ].filter((id) => id != null)
+      );
+      await Promise.all(Array.from(liveTabIds, (tabId) => setTabMaximizedState(tabId, false)));
       await Promise.all(tabSnapshots.map(([tabId]) => setTabMaximizedState(tabId, false)));
 
       for (const [originalWindowId, snapshot] of layoutWindowSnapshots) {
@@ -228,6 +281,9 @@ async function restoreLayoutState() {
       layoutTabSnapshots.clear();
       layoutWindowSnapshots.clear();
       layoutWindowToPane.clear();
+      if (api.storage?.local) {
+        await api.storage.local.remove(SNAPSHOT_STORAGE_KEY).catch(() => {});
+      }
       activeLayoutTabIds.clear();
       paneMaximizedTabIds.clear();
       activePaneOverlays.clear();
@@ -412,7 +468,7 @@ if (api.windows?.onRemoved) {
     activeLayoutTabIds.delete(pane.tabId);
     paneMaximizedTabIds.delete(pane.tabId);
     activePaneOverlays.delete(pane.tabId);
-    layoutTabSnapshots.delete(pane.tabId);
+    void persistRestoreState();
 
     const message = {
       type: "LAYOUT_WINDOW_CLOSED",
@@ -868,6 +924,67 @@ async function moveTabToWindowSlot(tabId, existingWindowId, rect, allWins, known
   return winId;
 }
 
+
+function applyCustomColumnBoundaries(rects, slots, area, boundaries) {
+  if (!Array.isArray(rects) || rects.length <= 1) return rects;
+  const colRatios = boundaries.colRatios;
+  const rowSplits = boundaries.rowSplits || {};
+  const leftBase = area.left ?? 0;
+  const topBase = area.top ?? 0;
+  const w = Math.max(640, area.width ?? 1280);
+  const h = Math.max(480, area.height ?? 800);
+
+  // Map tiers to column indices in order: hero -> secondary -> tertiary
+  const activeTiers = ["hero", "secondary", "tertiary"].filter((t) => slots.some((s) => s.tier === t));
+  if (activeTiers.length !== colRatios.length) return rects;
+
+  const colEdges = [leftBase];
+  let acc = 0;
+  for (let i = 0; i < colRatios.length; i++) {
+    acc += colRatios[i];
+    colEdges.push(leftBase + Math.round(w * Math.min(1, acc)));
+  }
+  colEdges[colEdges.length - 1] = leftBase + w;
+
+  const byTier = new Map();
+  slots.forEach((s, idx) => {
+    const t = s.tier || "secondary";
+    if (!byTier.has(t)) byTier.set(t, []);
+    byTier.get(t).push(idx);
+  });
+
+  const nextRects = rects.map((r) => ({ ...r }));
+  activeTiers.forEach((tier, cIdx) => {
+    const indices = byTier.get(tier) || [];
+    const x0 = colEdges[cIdx];
+    const x1 = colEdges[cIdx + 1];
+    const colW = Math.max(120, x1 - x0);
+    const splitKey = `hero-stack:${tier}`;
+    const rRatios = Array.isArray(rowSplits[splitKey]) && rowSplits[splitKey].length === indices.length
+      ? rowSplits[splitKey]
+      : indices.map(() => 1 / Math.max(1, indices.length));
+
+    let yCursor = topBase;
+    let rAcc = 0;
+    indices.forEach((slotIdx, i) => {
+      rAcc += rRatios[i];
+      const yNext = i === indices.length - 1
+        ? topBase + h
+        : topBase + Math.round(h * Math.min(1, rAcc));
+      const rowH = Math.max(80, yNext - yCursor);
+      nextRects[slotIdx] = clampRectToWorkarea({
+        left: x0,
+        top: yCursor,
+        width: colW,
+        height: rowH
+      }, area);
+      yCursor = yNext;
+    });
+  });
+
+  return nextRects;
+}
+
 function runTilePanesSerialized(msg) {
   tilingPromise = tilingPromise.catch((error) => {
     console.error("[VideoWall] recovering tile queue after failed pass", error);
@@ -921,8 +1038,12 @@ function runTilePanesSerialized(msg) {
     const layoutPaneCount = reflow ? Math.max(activeSlots.length, 1) : totalPanes;
 
     const allGridSlots = msg.slots.slice(0, layoutPaneCount);
-    const fullRects = computeSlotRects(allGridSlots, layout, area, { reflow });
-    const flowedRects = computeSlotRects(activeSlots, layout, area, { reflow });
+    let fullRects = computeSlotRects(allGridSlots, layout, area, { reflow });
+    let flowedRects = computeSlotRects(activeSlots, layout, area, { reflow });
+    if (msg.customBoundaries && Array.isArray(msg.customBoundaries.colRatios) && msg.customBoundaries.colRatios.length >= 2) {
+      fullRects = applyCustomColumnBoundaries(fullRects, allGridSlots, area, msg.customBoundaries);
+      flowedRects = applyCustomColumnBoundaries(flowedRects, activeSlots, area, msg.customBoundaries);
+    }
 
     const allWins = await getCachedNormalWindows(Boolean(msg.forceRefreshWindows));
     const updated = [];
@@ -930,7 +1051,10 @@ function runTilePanesSerialized(msg) {
     const addedSet = new Set(Array.isArray(msg.addedTabIds) ? msg.addedTabIds : []);
     const sourceWindowIds = new Set();
     const tabInfos = await Promise.all(activeSlots.map((slot) => api.tabs.get(slot.tabId).catch(() => null)));
-    await Promise.all(tabInfos.map((tabInfo) => captureLayoutSnapshot(tabInfo)));
+    await hydrateRestoreStateIfNeeded();
+    for (const tabInfo of tabInfos) {
+      await captureLayoutSnapshot(tabInfo);
+    }
 
     for (const slot of activeSlots) {
       activePaneOverlays.set(slot.tabId, slot.overlay || { muted: true, volume: 0 });
@@ -1031,6 +1155,13 @@ function runTilePanesSerialized(msg) {
         entries: geometry
       }
     };
+      setTimeout(() => {
+        for (const s of activeSlots) {
+          if (s.tabId != null) {
+            api.tabs.sendMessage(s.tabId, { type: "REPAINT_VIDEO" }).catch(() => {});
+          }
+        }
+      }, 120);
   });
 
   return tilingPromise;
@@ -1077,6 +1208,7 @@ api.runtime.onMessage.addListener((msg, sender) => {
 
   if (
     msg.type === "PROMOTE_FROM_WINDOW" ||
+    msg.type === "SOLO_PANE_FROM_WINDOW" ||
     msg.type === "WINDOW_AUDIO_CHANGED" ||
     msg.type === "TILE_WINDOWS_FROM_WINDOW"
   ) {
@@ -1129,37 +1261,107 @@ api.runtime.onMessage.addListener((msg, sender) => {
     })();
   }
 
+  if (msg.type === "TOGGLE_PLAY_PAUSE_ALL") {
+    return (async () => {
+      const tabIds = Array.isArray(msg.tabIds) ? msg.tabIds.filter(Boolean) : [];
+      const forceAction = msg.action === "pause" || msg.action === "play" ? msg.action : null;
+
+      for (const tabId of tabIds) {
+        if (api.scripting?.executeScript) {
+          try {
+            await api.scripting.executeScript({
+              target: { tabId, allFrames: true },
+              func: (explicitAction) => {
+                const videos = Array.from(
+                  document.querySelectorAll("video, video#chat-player_html5_api, .vjs-tech")
+                ).filter((el) => el.tagName === "VIDEO");
+                if (!videos.length) return false;
+                const sorted = videos.slice().sort(
+                  (a, b) => ((b.videoWidth || 0) * (b.videoHeight || 0)) - ((a.videoWidth || 0) * (a.videoHeight || 0))
+                );
+                const anchor = sorted[0] || videos[0];
+                const shouldPause = explicitAction
+                  ? (explicitAction === "pause")
+                  : !anchor.paused;
+
+                videos.forEach((v) => {
+                  try {
+                    if (shouldPause) {
+                      v.dataset.vwUserPaused = "1";
+                      v.pause();
+                    } else {
+                      delete v.dataset.vwUserPaused;
+                      const p = v.play();
+                      if (p && typeof p.catch === "function") p.catch(() => {});
+                    }
+                  } catch (_) {}
+                });
+                return true;
+              },
+              args: [forceAction]
+            });
+          } catch (_) {}
+        }
+        await api.tabs.sendMessage(tabId, {
+          type: "TOGGLE_PLAY_PAUSE",
+          action: forceAction
+        }).catch(() => {});
+      }
+      return { ok: true };
+    })();
+  }
+
   if (msg.type === "SET_TAB_MUTE" && msg.tabId) {
     return (async () => {
       const muted = Boolean(msg.muted);
       const prev = activePaneOverlays.get(msg.tabId) || {};
+      const nextVolume = typeof msg.volume === "number"
+        ? (muted ? 0 : Math.max(0.05, Math.min(1, msg.volume)))
+        : (muted ? 0 : (prev.volume > 0 ? prev.volume : 1));
       activePaneOverlays.set(msg.tabId, {
         ...prev,
         muted,
-        volume: muted ? 0 : (prev.volume > 0 ? prev.volume : 1)
+        volume: nextVolume
       });
+
+      if (!muted) {
+        const tabInfo = await api.tabs.get(msg.tabId).catch(() => null);
+        if (tabInfo?.mutedInfo?.muted) {
+          await api.tabs.update(msg.tabId, { muted: false }).catch(() => {});
+        }
+      }
 
       await ensureContentScript(msg.tabId, true);
 
       await api.tabs.sendMessage(msg.tabId, {
         type: "SET_MUTE",
-        muted
+        muted,
+        volume: nextVolume
       }).catch(() => {});
 
       if (api.scripting?.executeScript) {
         await api.scripting.executeScript({
           target: { tabId: msg.tabId, allFrames: true },
-          func: (shouldMute) => {
-            const videos = document.querySelectorAll("video, video#chat-player_html5_api, .vjs-tech");
-            for (const v of videos) {
-              if (v.tagName !== "VIDEO") continue;
+          func: (shouldMute, targetVol) => {
+            const mediaEls = document.querySelectorAll("video, audio, video#chat-player_html5_api, .vjs-tech");
+            for (const v of mediaEls) {
+              if (v.tagName !== "VIDEO" && v.tagName !== "AUDIO") continue;
+              const wasPlaying = v.tagName === "VIDEO" && !v.paused && !v.ended;
               v.muted = shouldMute;
-              if (!shouldMute && v.volume === 0) {
-                v.volume = 1;
+              if (!shouldMute) {
+                if (typeof targetVol === "number" && targetVol > 0) {
+                  v.volume = Math.max(0, Math.min(1, targetVol));
+                } else if (v.volume === 0) {
+                  v.volume = 1;
+                }
+              }
+              if (wasPlaying && v.paused) {
+                const p = v.play();
+                if (p && typeof p.catch === "function") p.catch(() => {});
               }
             }
           },
-          args: [muted]
+          args: [muted, nextVolume]
         }).catch(() => {});
       }
 
@@ -1171,6 +1373,54 @@ api.runtime.onMessage.addListener((msg, sender) => {
     invalidateCaches();
     api.tabs.reload(msg.tabId).catch(() => {});
     return false;
+  }
+
+  if (msg.type === "SET_TAB_MAXIMIZED" && msg.tabId) {
+    return (async () => {
+      const enabled = Boolean(msg.enabled);
+      if (enabled) {
+        paneMaximizedTabIds.add(msg.tabId);
+      } else {
+        paneMaximizedTabIds.delete(msg.tabId);
+      }
+      await ensureContentScript(msg.tabId, true);
+      const payload = {
+        type: "SET_MAXIMIZED",
+        active: true,
+        enabled,
+        overlay: msg.overlay
+      };
+      await api.tabs.sendMessage(msg.tabId, payload).catch(() => {});
+      if (enabled) {
+        setTimeout(() => {
+          api.tabs.sendMessage(msg.tabId, payload).catch(() => {});
+        }, 350);
+      }
+      return { ok: true, maximized: enabled };
+    })();
+  }
+
+  if (msg.type === "SET_MAXIMIZE_ALL") {
+    return (async () => {
+      const entries = Array.isArray(msg.entries) ? msg.entries : [];
+      const enabled = Boolean(msg.enabled);
+      for (const entry of entries) {
+        if (!entry?.tabId) continue;
+        if (enabled) {
+          paneMaximizedTabIds.add(entry.tabId);
+        } else {
+          paneMaximizedTabIds.delete(entry.tabId);
+        }
+        await ensureContentScript(entry.tabId, true);
+        await api.tabs.sendMessage(entry.tabId, {
+          type: "SET_MAXIMIZED",
+          active: true,
+          enabled,
+          overlay: entry.overlay
+        }).catch(() => {});
+      }
+      return { ok: true };
+    })();
   }
 
   if (msg.type === "UNMAXIMIZE_TAB" && msg.tabId) {
@@ -1191,5 +1441,162 @@ api.runtime.onMessage.addListener((msg, sender) => {
     return Promise.resolve({ ok: true });
   }
 
+  if (msg.type === "UNASSIGN_TAB" && msg.tabId) {
+    return (async () => {
+      const tabId = msg.tabId;
+      await hydrateRestoreStateIfNeeded();
+      await setTabMaximizedState(tabId, false).catch(() => {});
+      activeLayoutTabIds.delete(tabId);
+      paneMaximizedTabIds.delete(tabId);
+      activePaneOverlays.delete(tabId);
+
+      const snap = layoutTabSnapshots.get(tabId);
+      const origWinSnap = snap?.windowId != null ? layoutWindowSnapshots.get(snap.windowId) : null;
+      layoutTabSnapshots.delete(tabId);
+      for (const [winId, pInfo] of Array.from(layoutWindowToPane.entries())) {
+        if (pInfo?.tabId === tabId) {
+          layoutWindowToPane.delete(winId);
+        }
+      }
+
+      const tabInfo = await api.tabs.get(tabId).catch(() => null);
+      if (tabInfo) {
+        const oldWinId = tabInfo.windowId;
+        let targetWinId = snap?.windowId ?? null;
+        let recreatedWindow = false;
+        if (targetWinId != null) {
+          const targetWin = await api.windows.get(targetWinId).catch(() => null);
+          if (!targetWin || targetWin.type === "popup") {
+            targetWinId = null;
+          }
+        }
+        if (targetWinId == null && origWinSnap) {
+          const createOpts = {
+            tabId,
+            left: typeof origWinSnap.left === "number" ? origWinSnap.left : 0,
+            top: typeof origWinSnap.top === "number" ? origWinSnap.top : 0,
+            width: origWinSnap.width || 1000,
+            height: origWinSnap.height || 750,
+            focused: false
+          };
+          if (origWinSnap.type === "popup") createOpts.type = "popup";
+          const createdWin = await api.windows.create(createOpts).catch(() => null);
+          if (createdWin?.id != null) {
+            targetWinId = createdWin.id;
+            recreatedWindow = true;
+            if (origWinSnap.state && origWinSnap.state !== "normal") {
+              await api.windows.update(targetWinId, { state: origWinSnap.state }).catch(() => {});
+            }
+            if (snap?.windowId != null && snap.windowId !== targetWinId) {
+              layoutWindowSnapshots.delete(snap.windowId);
+              layoutWindowSnapshots.set(targetWinId, origWinSnap);
+              for (const [otherTabId, otherSnap] of layoutTabSnapshots.entries()) {
+                if (otherSnap?.windowId === snap.windowId) {
+                  layoutTabSnapshots.set(otherTabId, { ...otherSnap, windowId: targetWinId });
+                }
+              }
+            }
+          }
+        }
+        if (targetWinId == null) {
+          const normalWins = await getCachedNormalWindows(true).catch(() => []);
+          const fallbackWin = normalWins.find((w) => w.id !== controllerWindowId);
+          targetWinId = fallbackWin?.id ?? null;
+        }
+        if (!recreatedWindow && targetWinId != null && tabInfo.windowId !== targetWinId) {
+          await api.tabs.move(tabId, {
+            windowId: targetWinId,
+            index: typeof snap?.index === "number" ? snap.index : -1
+          }).catch(() => {});
+        }
+        if (snap?.pinned) {
+          await api.tabs.update(tabId, { pinned: true }).catch(() => {});
+        }
+        if (oldWinId != null && oldWinId !== targetWinId) {
+          const oldWin = await api.windows.get(oldWinId).catch(() => null);
+          const remTabs = await api.tabs.query({ windowId: oldWinId }).catch(() => []);
+          if (oldWin && oldWin.type === "popup" && remTabs.length === 0) {
+            await api.windows.remove(oldWinId).catch(() => {});
+          }
+        }
+        // Clean up windowSnapshot if no remaining tracked tabs belong to that window
+        if (targetWinId != null) {
+          const stillTrackedInWin = Array.from(layoutTabSnapshots.values()).some((s) => s?.windowId === targetWinId);
+          if (!stillTrackedInWin) {
+            layoutWindowSnapshots.delete(targetWinId);
+          }
+        }
+      }
+
+      await persistRestoreState().catch(() => {});
+      invalidateCaches();
+      await api.tabs.reload(tabId).catch(() => {});
+      return { ok: true };
+    })();
+  }
+
+  if (msg.type === "RELOAD_PANE_TAB" && (msg.tabId || sender?.tab?.id)) {
+    return (async () => {
+      const tabId = msg.tabId || sender?.tab?.id;
+      invalidateCaches();
+      await api.tabs.reload(tabId).catch(() => {});
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          api.tabs?.onUpdated?.removeListener?.(onUpd);
+          resolve();
+        };
+        const onUpd = (updatedTabId, changeInfo) => {
+          if (updatedTabId === tabId && changeInfo.status === "complete") {
+            finish();
+          }
+        };
+        const timer = setTimeout(finish, 2500);
+        api.tabs?.onUpdated?.addListener?.(onUpd);
+      });
+      await ensureContentScript(tabId, true).catch(() => {});
+      const overlay = activePaneOverlays.get(tabId) || { muted: true, volume: 0 };
+      const shouldMax = paneMaximizedTabIds.has(tabId);
+      await api.tabs.sendMessage(tabId, {
+        type: "SET_MAXIMIZED",
+        active: true,
+        enabled: shouldMax,
+        overlay
+      }).catch(() => {});
+      return { ok: true };
+    })();
+  }
+
   return false;
 });
+
+if (api.tabs?.onRemoved) {
+  api.tabs.onRemoved.addListener((tabId) => {
+    invalidateCaches();
+    activeLayoutTabIds.delete(tabId);
+    paneMaximizedTabIds.delete(tabId);
+    activePaneOverlays.delete(tabId);
+    layoutTabSnapshots.delete(tabId);
+    for (const [winId, pInfo] of Array.from(layoutWindowToPane.entries())) {
+      if (pInfo?.tabId === tabId) {
+        layoutWindowToPane.delete(winId);
+      }
+    }
+    void persistRestoreState().catch(() => {});
+
+    const message = {
+      type: "LAYOUT_TAB_CLOSED",
+      tabId
+    };
+    if (controllerTabId != null) {
+      api.tabs.sendMessage(controllerTabId, message).catch(() => {
+        pendingLayoutCommands.push(message);
+      });
+    } else {
+      pendingLayoutCommands.push(message);
+    }
+  });
+}
