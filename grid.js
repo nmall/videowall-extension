@@ -373,6 +373,14 @@ function handleControllerMessages(msg) {
     if (srcIdx >= 0 && srcIdx < panes.length) {
       void toggleSoloPane(srcIdx);
     }
+  } else if (msg.type === "PANE_MAXIMIZE_SYNC") {
+    const idx = msg.tabId != null
+      ? panes.findIndex((p) => p.tabId === msg.tabId)
+      : msg.paneIndex;
+    if (idx >= 0 && idx < panes.length) {
+      panes[idx].maximized = Boolean(msg.maximized);
+      renderGrid();
+    }
   } else if (msg.type === "WINDOW_PLAYBACK_CHANGED") {
     const idx = (msg.sourceTabId ?? msg.tabId) != null
       ? panes.findIndex((p) => p.tabId === (msg.sourceTabId ?? msg.tabId))

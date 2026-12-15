@@ -426,7 +426,7 @@ async function syncMaximizedTabs(nextActiveTabIds) {
 
   await Promise.all(removedTabIds.map((tabId) => setTabMaximizedState(tabId, false)));
   await Promise.all(Array.from(nextSet, (tabId) => {
-    const shouldMaximize = !activeLayoutTabIds.has(tabId) || paneMaximizedTabIds.has(tabId);
+    const shouldMaximize = paneMaximizedTabIds.has(tabId);
     const existingOverlay = activePaneOverlays.get(tabId) || { muted: true, volume: 0 };
     return setTabMaximizedState(tabId, shouldMaximize, existingOverlay, true);
   }));
@@ -1433,10 +1433,22 @@ api.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === "PANE_MAXIMIZE_CHANGED" && sender?.tab?.id != null) {
     const tabId = sender.tab.id;
     if (!activeLayoutTabIds.has(tabId)) return false;
-    if (msg.maximized) {
+    const nextMax = Boolean(msg.maximized);
+    if (nextMax) {
       paneMaximizedTabIds.add(tabId);
     } else {
       paneMaximizedTabIds.delete(tabId);
+    }
+    const syncPayload = {
+      type: "PANE_MAXIMIZE_SYNC",
+      tabId,
+      paneIndex: typeof msg.paneIndex === "number" ? msg.paneIndex : null,
+      maximized: nextMax
+    };
+    if (controllerTabId != null) {
+      api.tabs.sendMessage(controllerTabId, syncPayload).catch(() => {});
+    } else {
+      api.runtime.sendMessage(syncPayload).catch(() => {});
     }
     return Promise.resolve({ ok: true });
   }

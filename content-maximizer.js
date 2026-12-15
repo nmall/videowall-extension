@@ -441,11 +441,11 @@
         restorePrunedNodes(true);
         applyAudio(desiredMuted, desiredVolume);
         renderHud(findLargestVideo());
-        api.runtime.sendMessage({ type: "PANE_MAXIMIZE_CHANGED", maximized: false }).catch(() => {});
+        api.runtime.sendMessage({ type: "PANE_MAXIMIZE_CHANGED", paneIndex: overlayConfig.paneIndex, maximized: false }).catch(() => {});
       } else {
         isPaneMaximized = true;
         applyMaximize();
-        api.runtime.sendMessage({ type: "PANE_MAXIMIZE_CHANGED", maximized: true }).catch(() => {});
+        api.runtime.sendMessage({ type: "PANE_MAXIMIZE_CHANGED", paneIndex: overlayConfig.paneIndex, maximized: true }).catch(() => {});
       }
     });
 
