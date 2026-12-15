@@ -22,16 +22,11 @@
   };
 
   
-  const HUD_VISIBLE_MS = 5000;
-  const HUD_COOLDOWN_MS = 30000;
-  let hudSuppressedUntil = 0;
+  const HUD_VISIBLE_MS = 1500;
+  let isPointerInsideHud = false;
 
   function triggerHudHoverWake() {
     if (!isInActiveLayout && !isPaneMaximized) return;
-    if (Date.now() < hudSuppressedUntil) {
-      setHudVisible(false);
-      return;
-    }
     scheduleHudAutoHide(HUD_VISIBLE_MS);
   }
 
@@ -154,7 +149,7 @@
     style.textContent = `
       #${HUD_ID} {
         position: fixed !important;
-        top: 10px !important;
+        bottom: 10px !important;
         left: 10px !important;
         right: 10px !important;
         display: flex !important;
@@ -232,7 +227,7 @@
 
       @media (max-width: 760px) {
         #${HUD_ID} {
-          top: 4px !important;
+          bottom: 4px !important;
           left: 4px !important;
           right: 4px !important;
           display: grid !important;
@@ -355,15 +350,13 @@
       clearTimeout(hudHideTimer);
       hudHideTimer = null;
     }
-    if (Date.now() < hudSuppressedUntil) {
-      setHudVisible(false);
-      return;
-    }
     setHudVisible(true);
+    if (isPointerInsideHud) return;
     hudHideTimer = setTimeout(() => {
       hudHideTimer = null;
-      hudSuppressedUntil = Date.now() + HUD_COOLDOWN_MS;
-      setHudVisible(false);
+      if (!isPointerInsideHud) {
+        setHudVisible(false);
+      }
     }, delayMs);
   }
 
@@ -378,6 +371,18 @@
     if (!hud) {
       hud = document.createElement("div");
       hud.id = HUD_ID;
+      hud.addEventListener("pointerenter", () => {
+        isPointerInsideHud = true;
+        if (hudHideTimer) {
+          clearTimeout(hudHideTimer);
+          hudHideTimer = null;
+        }
+        setHudVisible(true);
+      });
+      hud.addEventListener("pointerleave", () => {
+        isPointerInsideHud = false;
+        scheduleHudAutoHide(HUD_VISIBLE_MS);
+      });
       document.documentElement.appendChild(hud);
     }
 
