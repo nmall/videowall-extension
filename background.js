@@ -1218,10 +1218,16 @@ api.runtime.onMessage.addListener((msg, sender) => {
     };
     if (msg.type === "WINDOW_AUDIO_CHANGED" && sender?.tab?.id != null) {
       const prev = activePaneOverlays.get(sender.tab.id) || {};
+      const rememberedVol = typeof msg.lastVolume === "number" && msg.lastVolume > 0
+        ? msg.lastVolume
+        : (!msg.muted && typeof msg.volume === "number" && msg.volume > 0
+            ? msg.volume
+            : (prev.lastVolume > 0 ? prev.lastVolume : 0.5));
       activePaneOverlays.set(sender.tab.id, {
         ...prev,
         muted: Boolean(msg.muted),
-        volume: typeof msg.volume === "number" ? msg.volume : (msg.muted ? 0 : 1)
+        volume: msg.muted ? 0 : rememberedVol,
+        lastVolume: rememberedVol
       });
     }
     if (controllerTabId != null) {
@@ -1315,13 +1321,17 @@ api.runtime.onMessage.addListener((msg, sender) => {
     return (async () => {
       const muted = Boolean(msg.muted);
       const prev = activePaneOverlays.get(msg.tabId) || {};
-      const nextVolume = typeof msg.volume === "number"
-        ? (muted ? 0 : Math.max(0.05, Math.min(1, msg.volume)))
-        : (muted ? 0 : (prev.volume > 0 ? prev.volume : 1));
+      const rememberedVol = typeof msg.lastVolume === "number" && msg.lastVolume > 0
+        ? Math.max(0.01, Math.min(1, msg.lastVolume))
+        : (!muted && typeof msg.volume === "number" && msg.volume > 0
+            ? Math.max(0.01, Math.min(1, msg.volume))
+            : (prev.lastVolume > 0 ? prev.lastVolume : (prev.volume > 0 ? prev.volume : 0.5)));
+      const nextVolume = muted ? 0 : rememberedVol;
       activePaneOverlays.set(msg.tabId, {
         ...prev,
         muted,
-        volume: nextVolume
+        volume: nextVolume,
+        lastVolume: rememberedVol
       });
 
       if (!muted) {
@@ -1350,9 +1360,9 @@ api.runtime.onMessage.addListener((msg, sender) => {
               v.muted = shouldMute;
               if (!shouldMute) {
                 if (typeof targetVol === "number" && targetVol > 0) {
-                  v.volume = Math.max(0, Math.min(1, targetVol));
+                  v.volume = Math.max(0.01, Math.min(1, targetVol));
                 } else if (v.volume === 0) {
-                  v.volume = 1;
+                  v.volume = 0.5;
                 }
               }
               if (wasPlaying && v.paused) {

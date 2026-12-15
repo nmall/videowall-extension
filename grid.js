@@ -23,7 +23,11 @@ async function toggleSoloPane(targetIndex) {
       preSoloMuteSnapshot.forEach((snap, idx) => {
         if (!panes[idx]) return;
         panes[idx].muted = Boolean(snap.muted);
-        panes[idx].volume = snap.muted ? 0 : (typeof snap.volume === "number" && snap.volume > 0 ? snap.volume : 1);
+        if (typeof snap.lastVolume === "number" && snap.lastVolume > 0) {
+          panes[idx].lastVolume = snap.lastVolume;
+        }
+        const restoredVol = panes[idx].lastVolume > 0 ? panes[idx].lastVolume : 0.5;
+        panes[idx].volume = snap.muted ? 0 : (typeof snap.volume === "number" && snap.volume > 0 ? snap.volume : restoredVol);
       });
     }
     soloPaneIndex = null;
@@ -33,15 +37,23 @@ async function toggleSoloPane(targetIndex) {
     if (!Array.isArray(preSoloMuteSnapshot)) {
       preSoloMuteSnapshot = panes.map((p) => ({
         muted: Boolean(p.muted),
-        volume: typeof p.volume === "number" ? p.volume : (p.muted ? 0 : 1)
+        volume: typeof p.volume === "number" ? p.volume : 0,
+        lastVolume: typeof p.lastVolume === "number" && p.lastVolume > 0 ? p.lastVolume : 0.5
       }));
     }
     soloPaneIndex = targetIndex;
     panes.forEach((p, idx) => {
       if (idx === targetIndex) {
+        const targetVol = typeof p.lastVolume === "number" && p.lastVolume > 0
+          ? p.lastVolume
+          : (typeof p.volume === "number" && p.volume > 0 ? p.volume : 0.5);
         p.muted = false;
-        p.volume = typeof p.volume === "number" && p.volume > 0 ? p.volume : 1;
+        p.lastVolume = targetVol;
+        p.volume = targetVol;
       } else {
+        if (!p.muted && typeof p.volume === "number" && p.volume > 0) {
+          p.lastVolume = p.volume;
+        }
         p.muted = true;
         p.volume = 0;
       }
@@ -55,7 +67,9 @@ async function toggleSoloPane(targetIndex) {
       return api.runtime.sendMessage({
         type: "SET_TAB_MUTE",
         tabId: p.tabId,
-        muted: Boolean(p.muted)
+        muted: Boolean(p.muted),
+        volume: p.muted ? 0 : (p.lastVolume > 0 ? p.lastVolume : 0.5),
+        lastVolume: p.lastVolume > 0 ? p.lastVolume : 0.5
       }).catch(() => {});
     })
   );
@@ -63,7 +77,7 @@ async function toggleSoloPane(targetIndex) {
 }
 
 function makeEmptyPane(id, tier = "tertiary") {
-  return { id, tier, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0, maximized: false, paused: false };
+  return { id, tier, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0, lastVolume: 0.5, maximized: false, paused: false };
 }
 
 function getDefaultTiersForLayout(layout, count = 6) {
@@ -332,7 +346,8 @@ async function applyAddTabCommand(msg) {
     title: tab.title || `Tab #${tab.tabId}`,
     url: tab.url || "",
     muted: true,
-    volume: 0
+    volume: 0,
+    lastVolume: 0.5
   };
 
   renderGrid();
@@ -397,9 +412,17 @@ function handleControllerMessages(msg) {
       ? panes.findIndex((p) => p.tabId === msg.sourceTabId)
       : msg.paneIndex;
     if (idx >= 0 && panes[idx]) {
-      panes[idx].muted = Boolean(msg.muted);
+      const nextMuted = Boolean(msg.muted);
+      panes[idx].muted = nextMuted;
+      if (typeof msg.lastVolume === "number" && msg.lastVolume > 0) {
+        panes[idx].lastVolume = msg.lastVolume;
+      } else if (!nextMuted && typeof msg.volume === "number" && msg.volume > 0) {
+        panes[idx].lastVolume = msg.volume;
+      }
       if (typeof msg.volume === "number") {
-        panes[idx].volume = msg.volume;
+        panes[idx].volume = nextMuted ? 0 : msg.volume;
+      } else {
+        panes[idx].volume = nextMuted ? 0 : (panes[idx].lastVolume || 0.5);
       }
       renderGrid();
     }
@@ -479,7 +502,8 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
       promoteTargets,
       paneCount: panes.length,
       muted: Boolean(p.muted),
-      volume: typeof p.volume === "number" ? p.volume : (p.muted ? 0 : 1)
+      volume: p.muted ? 0 : (typeof p.volume === "number" && p.volume > 0 ? p.volume : (p.lastVolume || 0.5)),
+      lastVolume: typeof p.lastVolume === "number" && p.lastVolume > 0 ? p.lastVolume : 0.5
     }
   }));
 
@@ -528,7 +552,7 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
 }
 
 async function swapPanes(idxA, idxB, focusTargetIdx = null) {
-  const fields = ["tabId", "title", "url", "muted", "volume"];
+  const fields = ["tabId", "title", "url", "muted", "volume", "lastVolume"];
   if (!panes[idxA].tabId || !panes[idxB].tabId) {
     fields.push("windowId");
   }
@@ -755,6 +779,7 @@ async function deletePaneAt(index) {
         url: removedPane.url,
         muted: removedPane.muted,
         volume: removedPane.volume,
+        lastVolume: removedPane.lastVolume ?? 0.5,
         paused: removedPane.paused,
         maximized: removedPane.maximized
       };
@@ -994,18 +1019,24 @@ function renderGrid() {
     mutePaneBtn.onclick = async () => {
       if (!pane.tabId) return;
       const nextMuted = !pane.muted;
-      pane.muted = nextMuted;
-      if (!nextMuted && (!pane.volume || pane.volume <= 0)) {
-        pane.volume = 1;
-      }
-      if (nextMuted) {
+      if (!nextMuted) {
+        const targetVol = typeof pane.lastVolume === "number" && pane.lastVolume > 0 ? pane.lastVolume : 0.5;
+        pane.lastVolume = targetVol;
+        pane.muted = false;
+        pane.volume = targetVol;
+      } else {
+        if (typeof pane.volume === "number" && pane.volume > 0) {
+          pane.lastVolume = pane.volume;
+        }
+        pane.muted = true;
         pane.volume = 0;
       }
       await api.runtime.sendMessage({
         type: "SET_TAB_MUTE",
         tabId: pane.tabId,
         muted: nextMuted,
-        volume: pane.volume
+        volume: pane.volume,
+        lastVolume: pane.lastVolume || 0.5
       }).catch(() => {});
       renderGrid();
     };
@@ -1122,7 +1153,7 @@ function renderGrid() {
 
       const metaEl = document.createElement("div");
       metaEl.className = "pane-meta";
-      const volPct = Math.round((pane.muted ? 0 : (pane.volume ?? 1)) * 100);
+      const volPct = Math.round((pane.muted ? 0 : (pane.volume > 0 ? pane.volume : (pane.lastVolume ?? 0.5))) * 100);
       metaEl.textContent = `Tab #${pane.tabId}${pane.windowId ? ` • Window #${pane.windowId}` : ""} • ${pane.muted ? "Muted" : `${volPct}%`}`;
 
       const focusBtn = document.createElement("button");
@@ -1169,6 +1200,7 @@ async function assignTabToPane(paneIndex, tab, { shouldTile = true } = {}) {
   targetPane.url = tab.url || "";
   targetPane.muted = true;
   targetPane.volume = 0;
+  targetPane.lastVolume = 0.5;
 
   if (previousTabId && !wasSameTab) {
     await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: previousTabId }).catch(() => {});
@@ -1317,12 +1349,24 @@ function setMuteAll(muted) {
     panes.forEach((pane, idx) => {
       if (!pane.tabId) return;
       const shouldMute = idx !== primaryIdx;
-      pane.muted = shouldMute;
-      pane.volume = shouldMute ? 0 : 1;
+      if (!shouldMute) {
+        const targetVol = typeof pane.lastVolume === "number" && pane.lastVolume > 0 ? pane.lastVolume : 0.5;
+        pane.lastVolume = targetVol;
+        pane.muted = false;
+        pane.volume = targetVol;
+      } else {
+        if (!pane.muted && typeof pane.volume === "number" && pane.volume > 0) {
+          pane.lastVolume = pane.volume;
+        }
+        pane.muted = true;
+        pane.volume = 0;
+      }
       api.runtime.sendMessage({
         type: "SET_TAB_MUTE",
         tabId: pane.tabId,
-        muted: shouldMute
+        muted: shouldMute,
+        volume: pane.volume,
+        lastVolume: pane.lastVolume || 0.5
       }).catch(() => {});
     });
     renderGrid();
@@ -1330,16 +1374,25 @@ function setMuteAll(muted) {
   }
   panes.forEach((pane) => {
     if (!pane.tabId) return;
-    pane.muted = Boolean(muted);
-    if (!muted && (pane.volume == null || pane.volume === 0)) {
-      pane.volume = 1;
-    } else if (muted) {
+    const shouldMute = Boolean(muted);
+    if (!shouldMute) {
+      const targetVol = typeof pane.lastVolume === "number" && pane.lastVolume > 0 ? pane.lastVolume : 0.5;
+      pane.lastVolume = targetVol;
+      pane.muted = false;
+      pane.volume = targetVol;
+    } else {
+      if (!pane.muted && typeof pane.volume === "number" && pane.volume > 0) {
+        pane.lastVolume = pane.volume;
+      }
+      pane.muted = true;
       pane.volume = 0;
     }
     api.runtime.sendMessage({
       type: "SET_TAB_MUTE",
       tabId: pane.tabId,
-      muted
+      muted: shouldMute,
+      volume: pane.volume,
+      lastVolume: pane.lastVolume || 0.5
     }).catch(() => {});
   });
   renderGrid();
@@ -1366,12 +1419,24 @@ function applyMuteNonPrimaryPolicy() {
     if (!pane.tabId) return;
     const shouldMute = idx !== primaryIdx;
     if (pane.muted !== shouldMute) {
-      pane.muted = shouldMute;
-      pane.volume = shouldMute ? 0 : (pane.volume > 0 ? pane.volume : 1);
+      if (!shouldMute) {
+        const targetVol = typeof pane.lastVolume === "number" && pane.lastVolume > 0 ? pane.lastVolume : 0.5;
+        pane.lastVolume = targetVol;
+        pane.muted = false;
+        pane.volume = targetVol;
+      } else {
+        if (typeof pane.volume === "number" && pane.volume > 0) {
+          pane.lastVolume = pane.volume;
+        }
+        pane.muted = true;
+        pane.volume = 0;
+      }
       api.runtime.sendMessage({
         type: "SET_TAB_MUTE",
         tabId: pane.tabId,
-        muted: shouldMute
+        muted: shouldMute,
+        volume: pane.volume,
+        lastVolume: pane.lastVolume || 0.5
       }).catch(() => {});
     }
   });

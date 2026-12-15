@@ -3,8 +3,10 @@
   globalThis.__VW_MAXIMIZER_LOADED__ = true;
 
   const api = globalThis.browser ?? globalThis.chrome;
+  const DEFAULT_UNMUTE_VOLUME = 0.5;
   let desiredMuted = true;
   let desiredVolume = 0;
+  let lastNonZeroVolume = DEFAULT_UNMUTE_VOLUME;
   let isPaneMaximized = false;
   let isInActiveLayout = false;
   let rafId = null;
@@ -149,14 +151,15 @@
     style.textContent = `
       #${HUD_ID} {
         position: fixed !important;
-        bottom: 10px !important;
-        left: 10px !important;
-        right: 10px !important;
+        bottom: 8px !important;
+        left: 8px !important;
+        right: 8px !important;
         display: flex !important;
+        flex-wrap: nowrap !important;
         justify-content: space-between !important;
         align-items: center !important;
-        gap: 8px !important;
-        padding: 6px 10px !important;
+        gap: 6px !important;
+        padding: 5px 8px !important;
         background: rgba(15, 15, 18, 0.92) !important;
         border: 1px solid rgba(255, 255, 255, 0.2) !important;
         border-radius: 6px !important;
@@ -165,6 +168,8 @@
         transition: opacity 0.2s ease !important;
         pointer-events: none;
         font-family: system-ui, sans-serif !important;
+        box-sizing: border-box !important;
+        overflow: hidden !important;
       }
 
       #${HUD_ID}.vw-hud-visible {
@@ -180,27 +185,42 @@
       .vw-row {
         display: flex !important;
         align-items: center !important;
-        flex-wrap: wrap !important;
-        gap: 6px !important;
+        flex-wrap: nowrap !important;
+        gap: 4px !important;
+        min-width: 0 !important;
+      }
+
+      #${HUD_ID} > .vw-row:first-child {
+        flex: 0 0 auto !important;
+      }
+
+      #${HUD_ID} > .vw-row:last-child {
+        flex: 1 1 auto !important;
+        min-width: 0 !important;
       }
 
       .vw-badge {
+        flex: 0 0 auto !important;
         background: rgba(59, 130, 246, 0.28) !important;
         color: #bfdbfe !important;
         font-size: 11px !important;
         font-weight: 700 !important;
-        padding: 2px 7px !important;
+        padding: 2px 6px !important;
         border-radius: 4px !important;
+        white-space: nowrap !important;
       }
 
       .vw-btn {
+        flex: 0 0 auto !important;
         background: rgba(39, 39, 42, 0.95) !important;
         color: #f4f4f5 !important;
         border: 1px solid rgba(161, 161, 170, 0.4) !important;
         border-radius: 4px !important;
-        padding: 3px 8px !important;
-        font-size: 12px !important;
+        padding: 2px 6px !important;
+        font-size: 11px !important;
         font-weight: 600 !important;
+        line-height: 1.2 !important;
+        white-space: nowrap !important;
         cursor: pointer !important;
       }
 
@@ -208,14 +228,18 @@
         background: rgba(37, 99, 235, 0.92) !important;
       }
 
-      .vw-slider {
-        width: 84px !important;
+      .vw-scrubber {
+        flex: 1 1 auto !important;
+        width: auto !important;
+        min-width: 36px !important;
         accent-color: #3b82f6 !important;
         cursor: pointer !important;
       }
 
-      .vw-scrubber {
-        width: 180px !important;
+      .vw-slider {
+        flex: 0 1 72px !important;
+        width: 72px !important;
+        min-width: 34px !important;
         accent-color: #3b82f6 !important;
         cursor: pointer !important;
       }
@@ -230,43 +254,32 @@
           bottom: 4px !important;
           left: 4px !important;
           right: 4px !important;
-          display: grid !important;
-          grid-template-columns: minmax(0, 1fr) !important;
-          gap: 4px !important;
-          padding: 4px 6px !important;
+          gap: 3px !important;
+          padding: 3px 5px !important;
         }
 
-        #${HUD_ID} > .vw-row:first-child {
-          width: 100% !important;
-          flex-wrap: nowrap !important;
-          overflow-x: auto !important;
-          scrollbar-width: none !important;
-          gap: 4px !important;
-        }
-
-        #${HUD_ID} > .vw-row:last-child {
-          width: 100% !important;
-          display: grid !important;
-          grid-template-columns: auto minmax(48px, 1fr) auto 64px !important;
-          gap: 4px !important;
+        .vw-row {
+          gap: 3px !important;
         }
 
         #${HUD_ID} .vw-btn {
-          flex: 0 0 auto !important;
-          padding: 2px 5px !important;
-          font-size: 11px !important;
-        }
-
-        #${HUD_ID} .vw-badge {
-          flex: 0 0 auto !important;
-          padding: 2px 5px !important;
+          padding: 2px 4px !important;
           font-size: 10px !important;
         }
 
-        #${HUD_ID} .vw-scrubber,
+        #${HUD_ID} .vw-badge {
+          padding: 2px 4px !important;
+          font-size: 10px !important;
+        }
+
+        #${HUD_ID} .vw-scrubber {
+          min-width: 24px !important;
+        }
+
         #${HUD_ID} .vw-slider {
-          width: 100% !important;
-          min-width: 0 !important;
+          flex: 0 1 46px !important;
+          width: 46px !important;
+          min-width: 24px !important;
         }
       }
     ` + (style.dataset.vwMaxRules === "1" ? getMaximizedCssRules() : "");
@@ -390,11 +403,14 @@
     const playerMuted = activeVideo
       ? Boolean(activeVideo.muted || activeVideo.volume === 0)
       : Boolean(desiredMuted);
-    const playerVol = activeVideo
-      ? (playerMuted ? 0 : activeVideo.volume)
-      : (Boolean(desiredMuted) ? 0 : (typeof desiredVolume === "number" ? desiredVolume : 1));
+    if (activeVideo && !activeVideo.muted && activeVideo.volume > 0) {
+      lastNonZeroVolume = activeVideo.volume;
+    } else if (!Boolean(desiredMuted) && typeof desiredVolume === "number" && desiredVolume > 0) {
+      lastNonZeroVolume = desiredVolume;
+    }
+    const playerVol = playerMuted ? 0 : lastNonZeroVolume;
     desiredMuted = playerMuted;
-    desiredVolume = playerMuted ? 0 : (playerVol > 0 ? playerVol : 1);
+    desiredVolume = playerVol;
 
     const muted = playerMuted;
     const vol = playerVol;
@@ -534,8 +550,9 @@
         : "Solo This Pane (Unmute This, Mute Others)";
       if (isSoloActive) {
         desiredMuted = false;
-        if (!desiredVolume || desiredVolume <= 0) desiredVolume = 1;
-        applyAudio(false, desiredVolume);
+        const targetVol = lastNonZeroVolume > 0 ? lastNonZeroVolume : DEFAULT_UNMUTE_VOLUME;
+        desiredVolume = targetVol;
+        applyAudio(false, targetVol);
         renderHud(videoEl);
       }
       api.runtime.sendMessage({
@@ -580,9 +597,12 @@
           : "Seeking unavailable";
 
         const realMuted = Boolean(videoEl.muted || videoEl.volume === 0);
-        const realVol = realMuted ? 0 : videoEl.volume;
+        if (!realMuted && videoEl.volume > 0) {
+          lastNonZeroVolume = videoEl.volume;
+        }
+        const realVol = realMuted ? 0 : lastNonZeroVolume;
         desiredMuted = realMuted;
-        desiredVolume = realMuted ? 0 : (realVol > 0 ? realVol : 1);
+        desiredVolume = realVol;
         muteBtn.textContent = realMuted ? "🔇" : "🔊";
         if (document.activeElement !== slider) {
           slider.value = String(realVol);
@@ -590,9 +610,12 @@
       };
       const updateVolumeControlsOnly = () => {
         const realMuted = Boolean(videoEl.muted || videoEl.volume === 0);
-        const realVol = realMuted ? 0 : videoEl.volume;
+        if (!realMuted && videoEl.volume > 0) {
+          lastNonZeroVolume = videoEl.volume;
+        }
+        const realVol = realMuted ? 0 : lastNonZeroVolume;
         desiredMuted = realMuted;
-        desiredVolume = realMuted ? 0 : (realVol > 0 ? realVol : 1);
+        desiredVolume = realVol;
         muteBtn.textContent = realMuted ? "🔇" : "🔊";
         if (document.activeElement !== slider) {
           slider.value = String(realVol);
@@ -601,7 +624,8 @@
           type: "WINDOW_AUDIO_CHANGED",
           paneIndex: overlayConfig.paneIndex,
           muted: realMuted,
-          volume: realVol
+          volume: realVol,
+          lastVolume: lastNonZeroVolume
         }).catch(() => {});
       };
       const eventNames = ["timeupdate", "durationchange", "loadedmetadata", "play", "pause", "ended", "emptied"];
@@ -622,17 +646,25 @@
 
     muteBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      const nextMuted = !muted;
-      const nextVol = !nextMuted && vol === 0 ? 1 : (nextMuted ? 0 : vol);
+      const currentVideo = videoEl || findLargestVideo();
+      const currentlyMuted = currentVideo
+        ? Boolean(currentVideo.muted || currentVideo.volume === 0)
+        : Boolean(desiredMuted);
+      if (!currentlyMuted && currentVideo && currentVideo.volume > 0) {
+        lastNonZeroVolume = currentVideo.volume;
+      }
+      const nextMuted = !currentlyMuted;
+      const nextVol = nextMuted ? 0 : (lastNonZeroVolume > 0 ? lastNonZeroVolume : DEFAULT_UNMUTE_VOLUME);
       desiredMuted = nextMuted;
       desiredVolume = nextVol;
       applyAudio(nextMuted, nextVol);
-      renderHud(videoEl);
+      renderHud(currentVideo);
       api.runtime.sendMessage({
         type: "WINDOW_AUDIO_CHANGED",
         paneIndex: overlayConfig.paneIndex,
         muted: nextMuted,
-        volume: nextVol
+        volume: nextVol,
+        lastVolume: lastNonZeroVolume
       }).catch(() => {});
     });
 
@@ -640,15 +672,19 @@
       e.stopPropagation();
       const val = parseFloat(e.target.value);
       const nowMuted = val <= 0.001;
+      if (!nowMuted && val > 0) {
+        lastNonZeroVolume = val;
+      }
       desiredMuted = nowMuted;
       desiredVolume = nowMuted ? 0 : val;
-      applyAudio(nowMuted, val);
+      applyAudio(nowMuted, nowMuted ? 0 : val);
       muteBtn.textContent = nowMuted ? "🔇" : "🔊";
       api.runtime.sendMessage({
         type: "WINDOW_AUDIO_CHANGED",
         paneIndex: overlayConfig.paneIndex,
         muted: nowMuted,
-        volume: nowMuted ? 0 : val
+        volume: nowMuted ? 0 : val,
+        lastVolume: lastNonZeroVolume
       }).catch(() => {});
     });
 
@@ -670,14 +706,21 @@
       }
       const wasPlaying = !v.paused && !v.ended;
       if (isMuted) {
+        if (!v.muted && v.volume > 0) {
+          lastNonZeroVolume = v.volume;
+        }
         v.muted = true;
-        v.volume = 0;
       } else {
         v.muted = false;
-        if (typeof volume === "number" && !Number.isNaN(volume)) {
-          v.volume = Math.max(0, Math.min(1, volume));
+        if (typeof volume === "number" && !Number.isNaN(volume) && volume > 0) {
+          const clamped = Math.max(0.01, Math.min(1, volume));
+          v.volume = clamped;
+          lastNonZeroVolume = clamped;
+        } else if (v.volume === 0) {
+          v.volume = lastNonZeroVolume > 0 ? lastNonZeroVolume : DEFAULT_UNMUTE_VOLUME;
+        } else {
+          lastNonZeroVolume = v.volume;
         }
-        if (v.volume === 0) v.volume = 1;
       }
       if (wasPlaying && v.paused) {
         const p = v.play();
@@ -775,16 +818,20 @@
       const active = msg.active !== undefined ? Boolean(msg.active) : Boolean(msg.enabled);
       if (msg.overlay) {
         const nextMuted = msg.overlay.muted !== undefined ? Boolean(msg.overlay.muted) : true;
-        const nextVol = typeof msg.overlay.volume === "number"
-          ? msg.overlay.volume
-          : (nextMuted ? 0 : 1);
+        if (typeof msg.overlay.lastVolume === "number" && msg.overlay.lastVolume > 0) {
+          lastNonZeroVolume = Math.max(0.01, Math.min(1, msg.overlay.lastVolume));
+        } else if (!nextMuted && typeof msg.overlay.volume === "number" && msg.overlay.volume > 0) {
+          lastNonZeroVolume = Math.max(0.01, Math.min(1, msg.overlay.volume));
+        }
+        const nextVol = nextMuted ? 0 : lastNonZeroVolume;
         overlayConfig = {
           tabId: msg.overlay.tabId ?? overlayConfig.tabId ?? null,
           paneIndex: msg.overlay.paneIndex ?? 0,
           promoteTargets: Array.isArray(msg.overlay.promoteTargets) ? msg.overlay.promoteTargets : [0, 1, 2],
           paneCount: msg.overlay.paneCount ?? 6,
           muted: nextMuted,
-          volume: nextMuted ? 0 : nextVol
+          volume: nextVol,
+          lastVolume: lastNonZeroVolume
         };
         desiredMuted = overlayConfig.muted;
         desiredVolume = overlayConfig.volume;
@@ -838,11 +885,15 @@
       desiredMuted = Boolean(msg.muted);
       if (!desiredMuted) {
         if (typeof msg.volume === "number" && msg.volume > 0) {
-          desiredVolume = Math.max(0.05, Math.min(1, msg.volume));
-        } else if (desiredVolume === null || desiredVolume === 0) {
-          desiredVolume = 1;
+          lastNonZeroVolume = Math.max(0.01, Math.min(1, msg.volume));
+        } else if (typeof msg.lastVolume === "number" && msg.lastVolume > 0) {
+          lastNonZeroVolume = Math.max(0.01, Math.min(1, msg.lastVolume));
         }
+        desiredVolume = lastNonZeroVolume > 0 ? lastNonZeroVolume : DEFAULT_UNMUTE_VOLUME;
       } else {
+        if (typeof msg.lastVolume === "number" && msg.lastVolume > 0) {
+          lastNonZeroVolume = Math.max(0.01, Math.min(1, msg.lastVolume));
+        }
         desiredVolume = 0;
       }
       applyAudio(desiredMuted, desiredVolume);
