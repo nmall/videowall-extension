@@ -338,6 +338,10 @@ async function applyAddTabCommand(msg) {
   const wasSameTab = previousTabId === tab.tabId;
   const slotWindowId = panes[idx].windowId ?? (idx === 0 ? (tab.windowId ?? null) : null);
 
+  if (previousTabId && !wasSameTab) {
+    await api.runtime.sendMessage({ type: "UNASSIGN_TAB", tabId: previousTabId }).catch(() => {});
+  }
+
   panes[idx] = {
     ...panes[idx],
     id: idx,
@@ -351,9 +355,6 @@ async function applyAddTabCommand(msg) {
   };
 
   renderGrid();
-  if (previousTabId && !wasSameTab) {
-    await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: previousTabId }).catch(() => {});
-  }
   await syncTileWindows({
     addedTabIds: wasSameTab ? [] : [tab.tabId],
     raisePaneWindows: true
@@ -428,6 +429,13 @@ function handleControllerMessages(msg) {
     }
   } else if (msg.type === "TILE_WINDOWS_FROM_WINDOW") {
     syncTileWindows({ forceRefreshWindows: true });
+  } else if (msg.type === "UNASSIGN_FROM_WINDOW") {
+    const idx = (msg.sourceTabId ?? msg.tabId) != null
+      ? panes.findIndex((p) => p.tabId === (msg.sourceTabId ?? msg.tabId))
+      : msg.paneIndex;
+    if (idx >= 0 && idx < panes.length) {
+      void unassignPane(idx);
+    }
   } else if (msg.type === "ADD_TAB_TO_LAYOUT") {
     applyAddTabCommand(msg);
   } else if (msg.type === "LAYOUT_TAB_CLOSED") {
@@ -542,6 +550,12 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
   }
 
   if (Array.isArray(res?.slots)) {
+    const activePaneIndices = new Set(res.slots.map((s) => s.paneIndex));
+    panes.forEach((p, idx) => {
+      if (!p.tabId && !activePaneIndices.has(idx)) {
+        p.windowId = null;
+      }
+    });
     for (const s of res.slots) {
       if (panes[s.paneIndex]) {
         panes[s.paneIndex].windowId = s.windowId;
@@ -552,14 +566,22 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
 }
 
 async function swapPanes(idxA, idxB, focusTargetIdx = null) {
-  const fields = ["tabId", "title", "url", "muted", "volume", "lastVolume"];
-  if (!panes[idxA].tabId || !panes[idxB].tabId) {
+  const fields = ["tabId", "title", "url", "muted", "volume", "lastVolume", "paused", "maximized"];
+  const hasEmpty = !panes[idxA].tabId || !panes[idxB].tabId;
+  if (hasEmpty) {
     fields.push("windowId");
   }
   for (const key of fields) {
     const tmp = panes[idxA][key];
     panes[idxA][key] = panes[idxB][key];
     panes[idxB][key] = tmp;
+  }
+  if (hasEmpty) {
+    for (const i of [idxA, idxB]) {
+      if (!panes[i].tabId) {
+        panes[i] = makeEmptyPane(i, panes[i].tier);
+      }
+    }
   }
   applyMuteNonPrimaryPolicy();
   renderGrid();
@@ -1060,8 +1082,10 @@ function renderGrid() {
         const pBtn = document.createElement("button");
         pBtn.className = "btn-promote btn-promote-priority";
         pBtn.textContent = `⇄ P${targetIdx + 1}`;
-        pBtn.title = `Promote / Swap Pane ${index + 1} with Pane ${targetIdx + 1}`;
-        pBtn.disabled = !pane.tabId;
+        pBtn.title = pane.tabId
+          ? `Promote / Swap Pane ${index + 1} with Pane ${targetIdx + 1}`
+          : `Swap Empty Pane ${index + 1} with Pane ${targetIdx + 1}`;
+        pBtn.disabled = false;
         pBtn.style.borderColor = "rgba(56, 189, 248, 0.55)";
         pBtn.style.background = "rgba(56, 189, 248, 0.14)";
         pBtn.style.color = "#e0f2fe";
@@ -1189,10 +1213,19 @@ async function assignTabToPane(paneIndex, tab, { shouldTile = true } = {}) {
     insertBalancedPane();
   }
 
+  const duplicateIdx = panes.findIndex((p, pIdx) => pIdx !== idx && p.tabId === tab.tabId);
+  if (duplicateIdx >= 0) {
+    panes[duplicateIdx] = makeEmptyPane(duplicateIdx, panes[duplicateIdx].tier);
+  }
+
   const targetPane = panes[idx];
   const previousTabId = targetPane.tabId;
   const wasSameTab = previousTabId === tab.tabId;
   const slotWindowId = targetPane.windowId ?? (idx === 0 ? (tab.windowId ?? null) : null);
+
+  if (previousTabId && !wasSameTab) {
+    await api.runtime.sendMessage({ type: "UNASSIGN_TAB", tabId: previousTabId }).catch(() => {});
+  }
 
   targetPane.tabId = tab.tabId;
   targetPane.windowId = slotWindowId;
@@ -1201,10 +1234,6 @@ async function assignTabToPane(paneIndex, tab, { shouldTile = true } = {}) {
   targetPane.muted = true;
   targetPane.volume = 0;
   targetPane.lastVolume = 0.5;
-
-  if (previousTabId && !wasSameTab) {
-    await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: previousTabId }).catch(() => {});
-  }
 
   if (shouldTile) {
     renderGrid();

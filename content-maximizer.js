@@ -497,7 +497,21 @@
       }).catch(() => {});
     });
 
-    left.append(maxToggleBtn, tileBtn, hudReloadBtn);
+    const hudUnassignBtn = document.createElement("button");
+    hudUnassignBtn.type = "button";
+    hudUnassignBtn.className = "vw-btn";
+    hudUnassignBtn.textContent = "⏏";
+    hudUnassignBtn.title = "Unassign Tab & Return to Origin";
+    hudUnassignBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      api.runtime.sendMessage({
+        type: "UNASSIGN_FROM_WINDOW",
+        tabId: overlayConfig.tabId ?? null,
+        paneIndex: overlayConfig.paneIndex
+      }).catch(() => {});
+    });
+
+    left.append(maxToggleBtn, tileBtn, hudReloadBtn, hudUnassignBtn);
 
     const right = document.createElement("div");
     right.className = "vw-row";

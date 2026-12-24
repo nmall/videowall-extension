@@ -1117,6 +1117,20 @@ function runTilePanesSerialized(msg) {
       layoutWindowToPane = new Map(updated
         .filter((entry) => entry.windowId != null)
         .map((entry) => [entry.windowId, { paneIndex: entry.paneIndex, tabId: entry.tabId }]));
+
+      const activeWindowIds = new Set(updated.map((u) => u.windowId).filter((id) => id != null));
+      for (const slot of msg.slots) {
+        if (slot.tabId == null && slot.windowId != null && !activeWindowIds.has(slot.windowId)) {
+          const orphanWin = await api.windows.get(slot.windowId).catch(() => null);
+          const orphanTabs = await api.tabs.query({ windowId: slot.windowId }).catch(() => []);
+          const realTabs = orphanTabs.filter((t) => !temporaryTabIds.includes(t.id));
+          if (orphanWin && orphanWin.type === "popup" && realTabs.length === 0) {
+            windowsClosingDuringTile.add(slot.windowId);
+            await api.windows.remove(slot.windowId).catch(() => {});
+            windowsClosingDuringTile.delete(slot.windowId);
+          }
+        }
+      }
     } finally {
       if (temporaryTabIds.length > 0) {
         await Promise.all(temporaryTabIds.map((tabId) => api.tabs.remove(tabId).catch(() => {})));
@@ -1210,7 +1224,8 @@ api.runtime.onMessage.addListener((msg, sender) => {
     msg.type === "PROMOTE_FROM_WINDOW" ||
     msg.type === "SOLO_PANE_FROM_WINDOW" ||
     msg.type === "WINDOW_AUDIO_CHANGED" ||
-    msg.type === "TILE_WINDOWS_FROM_WINDOW"
+    msg.type === "TILE_WINDOWS_FROM_WINDOW" ||
+    msg.type === "UNASSIGN_FROM_WINDOW"
   ) {
     const payload = {
       ...msg,
