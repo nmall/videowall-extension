@@ -426,7 +426,7 @@ async function syncMaximizedTabs(nextActiveTabIds) {
 
   await Promise.all(removedTabIds.map((tabId) => setTabMaximizedState(tabId, false)));
   await Promise.all(Array.from(nextSet, (tabId) => {
-    const shouldMaximize = !activeLayoutTabIds.has(tabId) || paneMaximizedTabIds.has(tabId);
+    const shouldMaximize = paneMaximizedTabIds.has(tabId);
     const existingOverlay = activePaneOverlays.get(tabId) || { muted: true, volume: 0 };
     return setTabMaximizedState(tabId, shouldMaximize, existingOverlay, true);
   }));
@@ -1117,6 +1117,20 @@ function runTilePanesSerialized(msg) {
       layoutWindowToPane = new Map(updated
         .filter((entry) => entry.windowId != null)
         .map((entry) => [entry.windowId, { paneIndex: entry.paneIndex, tabId: entry.tabId }]));
+
+      const activeWindowIds = new Set(updated.map((u) => u.windowId).filter((id) => id != null));
+      for (const slot of msg.slots) {
+        if (slot.tabId == null && slot.windowId != null && !activeWindowIds.has(slot.windowId)) {
+          const orphanWin = await api.windows.get(slot.windowId).catch(() => null);
+          const orphanTabs = await api.tabs.query({ windowId: slot.windowId }).catch(() => []);
+          const realTabs = orphanTabs.filter((t) => !temporaryTabIds.includes(t.id));
+          if (orphanWin && orphanWin.type === "popup" && realTabs.length === 0) {
+            windowsClosingDuringTile.add(slot.windowId);
+            await api.windows.remove(slot.windowId).catch(() => {});
+            windowsClosingDuringTile.delete(slot.windowId);
+          }
+        }
+      }
     } finally {
       if (temporaryTabIds.length > 0) {
         await Promise.all(temporaryTabIds.map((tabId) => api.tabs.remove(tabId).catch(() => {})));
@@ -1210,7 +1224,8 @@ api.runtime.onMessage.addListener((msg, sender) => {
     msg.type === "PROMOTE_FROM_WINDOW" ||
     msg.type === "SOLO_PANE_FROM_WINDOW" ||
     msg.type === "WINDOW_AUDIO_CHANGED" ||
-    msg.type === "TILE_WINDOWS_FROM_WINDOW"
+    msg.type === "TILE_WINDOWS_FROM_WINDOW" ||
+    msg.type === "UNASSIGN_FROM_WINDOW"
   ) {
     const payload = {
       ...msg,
@@ -1218,10 +1233,16 @@ api.runtime.onMessage.addListener((msg, sender) => {
     };
     if (msg.type === "WINDOW_AUDIO_CHANGED" && sender?.tab?.id != null) {
       const prev = activePaneOverlays.get(sender.tab.id) || {};
+      const rememberedVol = typeof msg.lastVolume === "number" && msg.lastVolume > 0
+        ? msg.lastVolume
+        : (!msg.muted && typeof msg.volume === "number" && msg.volume > 0
+            ? msg.volume
+            : (prev.lastVolume > 0 ? prev.lastVolume : 0.5));
       activePaneOverlays.set(sender.tab.id, {
         ...prev,
         muted: Boolean(msg.muted),
-        volume: typeof msg.volume === "number" ? msg.volume : (msg.muted ? 0 : 1)
+        volume: msg.muted ? 0 : rememberedVol,
+        lastVolume: rememberedVol
       });
     }
     if (controllerTabId != null) {
@@ -1315,13 +1336,17 @@ api.runtime.onMessage.addListener((msg, sender) => {
     return (async () => {
       const muted = Boolean(msg.muted);
       const prev = activePaneOverlays.get(msg.tabId) || {};
-      const nextVolume = typeof msg.volume === "number"
-        ? (muted ? 0 : Math.max(0.05, Math.min(1, msg.volume)))
-        : (muted ? 0 : (prev.volume > 0 ? prev.volume : 1));
+      const rememberedVol = typeof msg.lastVolume === "number" && msg.lastVolume > 0
+        ? Math.max(0.01, Math.min(1, msg.lastVolume))
+        : (!muted && typeof msg.volume === "number" && msg.volume > 0
+            ? Math.max(0.01, Math.min(1, msg.volume))
+            : (prev.lastVolume > 0 ? prev.lastVolume : (prev.volume > 0 ? prev.volume : 0.5)));
+      const nextVolume = muted ? 0 : rememberedVol;
       activePaneOverlays.set(msg.tabId, {
         ...prev,
         muted,
-        volume: nextVolume
+        volume: nextVolume,
+        lastVolume: rememberedVol
       });
 
       if (!muted) {
@@ -1350,9 +1375,9 @@ api.runtime.onMessage.addListener((msg, sender) => {
               v.muted = shouldMute;
               if (!shouldMute) {
                 if (typeof targetVol === "number" && targetVol > 0) {
-                  v.volume = Math.max(0, Math.min(1, targetVol));
+                  v.volume = Math.max(0.01, Math.min(1, targetVol));
                 } else if (v.volume === 0) {
-                  v.volume = 1;
+                  v.volume = 0.5;
                 }
               }
               if (wasPlaying && v.paused) {
@@ -1433,10 +1458,22 @@ api.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === "PANE_MAXIMIZE_CHANGED" && sender?.tab?.id != null) {
     const tabId = sender.tab.id;
     if (!activeLayoutTabIds.has(tabId)) return false;
-    if (msg.maximized) {
+    const nextMax = Boolean(msg.maximized);
+    if (nextMax) {
       paneMaximizedTabIds.add(tabId);
     } else {
       paneMaximizedTabIds.delete(tabId);
+    }
+    const syncPayload = {
+      type: "PANE_MAXIMIZE_SYNC",
+      tabId,
+      paneIndex: typeof msg.paneIndex === "number" ? msg.paneIndex : null,
+      maximized: nextMax
+    };
+    if (controllerTabId != null) {
+      api.tabs.sendMessage(controllerTabId, syncPayload).catch(() => {});
+    } else {
+      api.runtime.sendMessage(syncPayload).catch(() => {});
     }
     return Promise.resolve({ ok: true });
   }
