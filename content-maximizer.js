@@ -43,6 +43,29 @@
   const KEEP_ATTR = "data-vw-keep";
   const TARGET_ATTR = "data-vw-target";
   const PRUNED_ATTR = "data-vw-pruned";
+  const CAPTION_ATTR = "data-vw-caption";
+
+  // Site-rendered subtitle/caption overlays live beside the <video> element rather
+  // than inside it (YouTube .ytp-caption-window-container, Video.js text tracks, etc.).
+  const CAPTION_SELECTORS = [
+    ".ytp-subtitles-renderer",
+    ".ytp-caption-window-container",
+    ".ytp-caption-window-rollup",
+    ".ytp-caption-window-bottom",
+    ".caption-visual-line",
+    ".vjs-text-track-display",
+    ".vjs-text-track-cue",
+    "[class*='subtitle' i]",
+    "[class*='caption-window' i]",
+    "[class*='text-track' i]",
+    "[id*='subtitle' i]",
+    "[id*='caption-window' i]",
+    "[id*='text-track' i]",
+    "[data-testid*='caption' i]",
+    "[aria-label*='subtitle' i]",
+    "[aria-label*='caption' i]",
+    "track"
+  ].join(", ");
 
   function findLargestVideo() {
     const videos = Array.from(
@@ -56,9 +79,10 @@
   }
 
   function markChain(videoEl) {
-    document.querySelectorAll(`[${KEEP_ATTR}],[${TARGET_ATTR}]`).forEach((el) => {
+    document.querySelectorAll(`[${KEEP_ATTR}],[${TARGET_ATTR}],[${CAPTION_ATTR}]`).forEach((el) => {
       el.removeAttribute(KEEP_ATTR);
       el.removeAttribute(TARGET_ATTR);
+      el.removeAttribute(CAPTION_ATTR);
     });
 
     videoEl.setAttribute(TARGET_ATTR, "1");
@@ -74,6 +98,49 @@
     }
     document.documentElement?.setAttribute(KEEP_ATTR, "1");
     document.body?.setAttribute(KEEP_ATTR, "1");
+  }
+
+  function isCaptionOverlay(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el === document.body || el === document.documentElement) return false;
+    // Already-classified captions keep their overlay positioning across re-checks.
+    if (el.hasAttribute(CAPTION_ATTR)) return true;
+    if (!el.matches(CAPTION_SELECTORS)) return false;
+    if (el.tagName === "TRACK") return true;
+    // Only overlay-style caption renderers; ignore static page text such as photo captions.
+    const position = getComputedStyle(el).position;
+    return position === "absolute" || position === "fixed";
+  }
+
+  function markCaptionOverlays() {
+    for (const el of document.querySelectorAll(CAPTION_SELECTORS)) {
+      if (!isCaptionOverlay(el)) continue;
+      // Preserve the caption subtree from DOM pruning and fullscreen resets.
+      for (const node of [el, ...el.querySelectorAll("*")]) {
+        restorePrunedElement(node);
+        node.setAttribute(KEEP_ATTR, "1");
+        node.setAttribute(CAPTION_ATTR, "1");
+      }
+      // Keep (and unprune) the ancestor path so caption containers stay mounted.
+      let parent = el.parentElement;
+      while (parent && parent !== document.documentElement) {
+        restorePrunedElement(parent);
+        parent.setAttribute(KEEP_ATTR, "1");
+        parent = parent.parentElement;
+      }
+    }
+  }
+
+  function restorePrunedElement(el) {
+    if (!el.hasAttribute(PRUNED_ATTR)) return;
+    const previousStyle = prunedStyleSnapshots.get(el);
+    el.removeAttribute(PRUNED_ATTR);
+    if (previousStyle?.value) {
+      el.style.setProperty("display", previousStyle.value, previousStyle.priority);
+    } else {
+      el.style.removeProperty("display");
+    }
+    prunedStyleSnapshots.delete(el);
   }
 
   function pruneNonChainNodes(root = document.body) {
@@ -98,19 +165,11 @@
 
   function restorePrunedNodes(keepHud = false) {
     lastMaximizedVideoEl = null;
-    document.querySelectorAll(`[${PRUNED_ATTR}]`).forEach((el) => {
-      const previousStyle = prunedStyleSnapshots.get(el);
-      el.removeAttribute(PRUNED_ATTR);
-      if (previousStyle?.value) {
-        el.style.setProperty("display", previousStyle.value, previousStyle.priority);
-      } else {
-        el.style.removeProperty("display");
-      }
-      prunedStyleSnapshots.delete(el);
-    });
-    document.querySelectorAll(`[${KEEP_ATTR}],[${TARGET_ATTR}]`).forEach((el) => {
+    document.querySelectorAll(`[${PRUNED_ATTR}]`).forEach(restorePrunedElement);
+    document.querySelectorAll(`[${KEEP_ATTR}],[${TARGET_ATTR}],[${CAPTION_ATTR}]`).forEach((el) => {
       el.removeAttribute(KEEP_ATTR);
       el.removeAttribute(TARGET_ATTR);
+      el.removeAttribute(CAPTION_ATTR);
     });
     document.querySelectorAll("video.vw-max-video").forEach((v) => {
       v.classList.remove("vw-max-video");
@@ -296,7 +355,7 @@
         background: #000 !important;
       }
 
-      [${KEEP_ATTR}="1"] {
+      [${KEEP_ATTR}="1"]:not([${CAPTION_ATTR}="1"]) {
         position: static !important;
         margin: 0 !important;
         padding: 0 !important;
@@ -306,11 +365,14 @@
         background: #000 !important;
       }
 
+      [${KEEP_ATTR}="1"][${CAPTION_ATTR}="1"] {
+        z-index: 2147483643 !important;
+      }
+
       .vjs-control-bar,
       .vjs-loading-spinner,
       .vjs-big-play-button,
       .vjs-modal-dialog,
-      .vjs-text-track-display,
       .vjs-poster {
         display: none !important;
       }
@@ -782,6 +844,7 @@
           pruneNonChainNodes(document.body);
           lastMaximizedVideoEl = videoEl;
         }
+        markCaptionOverlays();
         videoEl.classList.add("vw-max-video");
         recoverBlackVideoFrame(videoEl);
         applyAudio(desiredMuted, desiredVolume);
