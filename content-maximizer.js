@@ -21,6 +21,26 @@
     volume: 0
   };
 
+  
+  const HUD_VISIBLE_MS = 5000;
+  const HUD_COOLDOWN_MS = 30000;
+  let hudSuppressedUntil = 0;
+
+  function triggerHudHoverWake() {
+    if (!isInActiveLayout && !isPaneMaximized) return;
+    if (Date.now() < hudSuppressedUntil) {
+      setHudVisible(false);
+      return;
+    }
+    scheduleHudAutoHide(HUD_VISIBLE_MS);
+  }
+
+  if (!globalThis.__VW_HUD_WAKE_BOUND__) {
+    globalThis.__VW_HUD_WAKE_BOUND__ = true;
+    window.addEventListener("pointermove", triggerHudHoverWake, { passive: true });
+    window.addEventListener("pointerenter", triggerHudHoverWake, { passive: true });
+  }
+
   const STYLE_ID = "vw-max-style";
   const HUD_ID = "vw-hud";
   const KEEP_ATTR = "data-vw-keep";
@@ -80,6 +100,7 @@
   }
 
   function restorePrunedNodes(keepHud = false) {
+    lastMaximizedVideoEl = null;
     document.querySelectorAll(`[${PRUNED_ATTR}]`).forEach((el) => {
       const previousStyle = prunedStyleSnapshots.get(el);
       el.removeAttribute(PRUNED_ATTR);
@@ -145,16 +166,20 @@
         border: 1px solid rgba(255, 255, 255, 0.2) !important;
         border-radius: 6px !important;
         z-index: 2147483647 !important;
-        opacity: 0 !important;
-        transition: opacity 0.14s ease !important;
-        pointer-events: auto !important;
+        opacity: 0;
+        transition: opacity 0.2s ease !important;
+        pointer-events: none;
         font-family: system-ui, sans-serif !important;
       }
 
-      html:hover #${HUD_ID},
-      #${HUD_ID}:hover,
-      #${HUD_ID}:focus-within {
-        opacity: 1 !important;
+      #${HUD_ID}.vw-hud-visible {
+        opacity: 1;
+        pointer-events: auto;
+      }
+
+      #${HUD_ID}.vw-hud-hidden {
+        opacity: 0 !important;
+        pointer-events: none !important;
       }
 
       .vw-row {
@@ -306,6 +331,42 @@
     style.textContent += getMaximizedCssRules();
   }
 
+  
+  let hudHideTimer = null;
+
+  function setHudVisible(visible) {
+    const hud = document.getElementById(HUD_ID);
+    if (!hud) return;
+    if (visible) {
+      hud.classList.remove("vw-hud-hidden");
+      hud.classList.add("vw-hud-visible");
+      hud.style.setProperty("opacity", "1", "important");
+      hud.style.setProperty("pointer-events", "auto", "important");
+    } else {
+      hud.classList.remove("vw-hud-visible");
+      hud.classList.add("vw-hud-hidden");
+      hud.style.setProperty("opacity", "0", "important");
+      hud.style.setProperty("pointer-events", "none", "important");
+    }
+  }
+
+  function scheduleHudAutoHide(delayMs = HUD_VISIBLE_MS) {
+    if (hudHideTimer) {
+      clearTimeout(hudHideTimer);
+      hudHideTimer = null;
+    }
+    if (Date.now() < hudSuppressedUntil) {
+      setHudVisible(false);
+      return;
+    }
+    setHudVisible(true);
+    hudHideTimer = setTimeout(() => {
+      hudHideTimer = null;
+      hudSuppressedUntil = Date.now() + HUD_COOLDOWN_MS;
+      setHudVisible(false);
+    }, delayMs);
+  }
+
   function renderHud(videoEl) {
     if (window.self !== window.top) return;
     if (!isInActiveLayout && !isPaneMaximized) return;
@@ -320,8 +381,18 @@
       document.documentElement.appendChild(hud);
     }
 
-    const muted = Boolean(desiredMuted);
-    const vol = muted ? 0 : (typeof desiredVolume === "number" ? desiredVolume : 1);
+    const activeVideo = videoEl || findLargestVideo();
+    const playerMuted = activeVideo
+      ? Boolean(activeVideo.muted || activeVideo.volume === 0)
+      : Boolean(desiredMuted);
+    const playerVol = activeVideo
+      ? (playerMuted ? 0 : activeVideo.volume)
+      : (Boolean(desiredMuted) ? 0 : (typeof desiredVolume === "number" ? desiredVolume : 1));
+    desiredMuted = playerMuted;
+    desiredVolume = playerMuted ? 0 : (playerVol > 0 ? playerVol : 1);
+
+    const muted = playerMuted;
+    const vol = playerVol;
 
     hud.textContent = "";
 
@@ -391,7 +462,21 @@
       }).catch(() => {});
     });
 
-    left.append(maxToggleBtn, tileBtn);
+    const hudReloadBtn = document.createElement("button");
+    hudReloadBtn.type = "button";
+    hudReloadBtn.className = "vw-btn";
+    hudReloadBtn.textContent = "↻";
+    hudReloadBtn.title = "Reload Tab & Re-inject Overlay";
+    hudReloadBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      api.runtime.sendMessage({
+        type: "RELOAD_PANE_TAB",
+        tabId: overlayConfig.tabId ?? null,
+        paneIndex: overlayConfig.paneIndex
+      }).catch(() => {});
+    });
+
+    left.append(maxToggleBtn, tileBtn, hudReloadBtn);
 
     const right = document.createElement("div");
     right.className = "vw-row";
@@ -429,6 +514,32 @@
       } catch (_) {}
     });
 
+    let isSoloActive = false;
+    const hudSoloBtn = document.createElement("button");
+    hudSoloBtn.type = "button";
+    hudSoloBtn.className = "vw-btn";
+    hudSoloBtn.textContent = "🎧";
+    hudSoloBtn.title = "Solo This Pane (Unmute This, Mute Others)";
+    hudSoloBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      isSoloActive = !isSoloActive;
+      hudSoloBtn.textContent = isSoloActive ? "🎧 On" : "🎧";
+      hudSoloBtn.title = isSoloActive
+        ? "Exit Solo (Restore Previous Mute States)"
+        : "Solo This Pane (Unmute This, Mute Others)";
+      if (isSoloActive) {
+        desiredMuted = false;
+        if (!desiredVolume || desiredVolume <= 0) desiredVolume = 1;
+        applyAudio(false, desiredVolume);
+        renderHud(videoEl);
+      }
+      api.runtime.sendMessage({
+        type: "SOLO_PANE_FROM_WINDOW",
+        tabId: overlayConfig.tabId ?? null,
+        sourcePaneIndex: overlayConfig.paneIndex
+      }).catch(() => {});
+    });
+
     const muteBtn = document.createElement("button");
     muteBtn.type = "button";
     muteBtn.className = "vw-btn";
@@ -446,8 +557,15 @@
       const updatePlaybackControls = () => {
         const duration = videoEl.duration;
         const hasDuration = Number.isFinite(duration) && duration > 0;
-        playButton.textContent = videoEl.paused || videoEl.ended ? "▶" : "⏸";
-        playButton.title = videoEl.paused || videoEl.ended ? "Play" : "Pause";
+        const nowPaused = Boolean(videoEl.paused || videoEl.ended);
+        playButton.textContent = nowPaused ? "▶" : "⏸";
+        playButton.title = nowPaused ? "Play" : "Pause";
+        api.runtime.sendMessage({
+          type: "WINDOW_PLAYBACK_CHANGED",
+          tabId: overlayConfig.tabId ?? null,
+          paneIndex: overlayConfig.paneIndex,
+          paused: nowPaused
+        }).catch(() => {});
         scrubber.disabled = !hasDuration;
         scrubber.value = hasDuration
           ? String(Math.round((videoEl.currentTime / duration) * 1000))
@@ -455,6 +573,31 @@
         scrubber.title = hasDuration
           ? `${Math.floor(videoEl.currentTime)} / ${Math.floor(duration)} seconds`
           : "Seeking unavailable";
+
+        const realMuted = Boolean(videoEl.muted || videoEl.volume === 0);
+        const realVol = realMuted ? 0 : videoEl.volume;
+        desiredMuted = realMuted;
+        desiredVolume = realMuted ? 0 : (realVol > 0 ? realVol : 1);
+        muteBtn.textContent = realMuted ? "🔇" : "🔊";
+        if (document.activeElement !== slider) {
+          slider.value = String(realVol);
+        }
+      };
+      const updateVolumeControlsOnly = () => {
+        const realMuted = Boolean(videoEl.muted || videoEl.volume === 0);
+        const realVol = realMuted ? 0 : videoEl.volume;
+        desiredMuted = realMuted;
+        desiredVolume = realMuted ? 0 : (realVol > 0 ? realVol : 1);
+        muteBtn.textContent = realMuted ? "🔇" : "🔊";
+        if (document.activeElement !== slider) {
+          slider.value = String(realVol);
+        }
+        api.runtime.sendMessage({
+          type: "WINDOW_AUDIO_CHANGED",
+          paneIndex: overlayConfig.paneIndex,
+          muted: realMuted,
+          volume: realVol
+        }).catch(() => {});
       };
       const eventNames = ["timeupdate", "durationchange", "loadedmetadata", "play", "pause", "ended", "emptied"];
       const listeners = eventNames.map((eventName) => {
@@ -462,6 +605,8 @@
         videoEl.addEventListener(eventName, listener);
         return [eventName, listener];
       });
+      listeners.push(["volumechange", updateVolumeControlsOnly]);
+      videoEl.addEventListener("volumechange", updateVolumeControlsOnly);
       playbackBindings = { video: videoEl, listeners };
       updatePlaybackControls();
     } else {
@@ -502,7 +647,7 @@
       }).catch(() => {});
     });
 
-    right.append(playButton, scrubber, muteBtn, slider);
+    right.append(playButton, scrubber, muteBtn, slider, hudSoloBtn);
     hud.append(left, right);
   }
 
@@ -518,17 +663,20 @@
           volume: v.volume
         });
       }
+      const wasPlaying = !v.paused && !v.ended;
       if (isMuted) {
         v.muted = true;
-        v.defaultMuted = true;
         v.volume = 0;
       } else {
         v.muted = false;
-        v.defaultMuted = false;
         if (typeof volume === "number" && !Number.isNaN(volume)) {
           v.volume = Math.max(0, Math.min(1, volume));
         }
         if (v.volume === 0) v.volume = 1;
+      }
+      if (wasPlaying && v.paused) {
+        const p = v.play();
+        if (p && typeof p.catch === "function") p.catch(() => {});
       }
     }
   }
@@ -542,6 +690,19 @@
     videoAudioSnapshots.clear();
   }
 
+  
+  let lastMaximizedVideoEl = null;
+
+  function recoverBlackVideoFrame(videoEl) {
+    if (!videoEl) return;
+    try {
+      if (!videoEl.paused && videoEl.readyState >= 2) {
+        const p = videoEl.play();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      }
+    } catch (_) {}
+  }
+
   function applyMaximize() {
     if (!isPaneMaximized || isApplying) return;
     isApplying = true;
@@ -550,10 +711,20 @@
       const videoEl = findLargestVideo();
       injectMaximizedStyle();
       if (videoEl) {
-        markChain(videoEl);
-        pruneNonChainNodes(document.body);
+        const videoChanged =
+          videoEl !== lastMaximizedVideoEl ||
+          !videoEl.isConnected ||
+          !videoEl.hasAttribute(TARGET_ATTR);
+        if (videoChanged) {
+          markChain(videoEl);
+          pruneNonChainNodes(document.body);
+          lastMaximizedVideoEl = videoEl;
+        }
         videoEl.classList.add("vw-max-video");
+        recoverBlackVideoFrame(videoEl);
         applyAudio(desiredMuted, desiredVolume);
+      } else {
+        lastMaximizedVideoEl = null;
       }
       renderHud(videoEl);
     } finally {
@@ -573,6 +744,24 @@
     if (msg.type === "PING") {
       return Promise.resolve({ ok: true });
     }
+    if (msg.type === "REPAINT_VIDEO") {
+      const v = findLargestVideo();
+      if (v) {
+        try {
+          v.style.setProperty("opacity", "0.999", "important");
+          requestAnimationFrame(() => {
+            try {
+              v.style.setProperty("opacity", "1", "important");
+              if (!v.paused && v.readyState >= 2) {
+                const p = v.play();
+                if (p && typeof p.catch === "function") p.catch(() => {});
+              }
+            } catch (_) {}
+          });
+        } catch (_) {}
+      }
+      return Promise.resolve({ ok: true });
+    }
     if (msg.type === "CHECK_VIDEO") {
       const count = document.querySelectorAll("video, video#chat-player_html5_api, .vjs-tech").length;
       return Promise.resolve({ hasVideo: count > 0, videoCount: count });
@@ -585,6 +774,7 @@
           ? msg.overlay.volume
           : (nextMuted ? 0 : 1);
         overlayConfig = {
+          tabId: msg.overlay.tabId ?? overlayConfig.tabId ?? null,
           paneIndex: msg.overlay.paneIndex ?? 0,
           promoteTargets: Array.isArray(msg.overlay.promoteTargets) ? msg.overlay.promoteTargets : [0, 1, 2],
           paneCount: msg.overlay.paneCount ?? 6,
@@ -600,6 +790,12 @@
       if (active && isPaneMaximized) {
         applyAudio(desiredMuted, desiredVolume);
         applyMaximize();
+        setTimeout(() => {
+          if (isInActiveLayout && isPaneMaximized) applyMaximize();
+        }, 250);
+        setTimeout(() => {
+          if (isInActiveLayout && isPaneMaximized) applyMaximize();
+        }, 700);
       } else {
         if (rafId) {
           cancelAnimationFrame(rafId);
@@ -615,10 +811,35 @@
       }
       return Promise.resolve({ ok: true, maximized: isPaneMaximized });
     }
+    if (msg.type === "TOGGLE_PLAY_PAUSE") {
+      const video = findLargestVideo() || document.querySelector("video");
+      if (video) {
+        const shouldPause = msg.action === "pause"
+          ? true
+          : msg.action === "play"
+            ? false
+            : !video.paused;
+        if (shouldPause) {
+          video.pause();
+        } else {
+          const p = video.play();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        }
+      }
+      return Promise.resolve({ ok: true });
+    }
+
     if (msg.type === "SET_MUTE") {
       desiredMuted = Boolean(msg.muted);
-      if (!desiredMuted && (desiredVolume === null || desiredVolume === 0)) desiredVolume = 1;
-      if (desiredMuted) desiredVolume = 0;
+      if (!desiredMuted) {
+        if (typeof msg.volume === "number" && msg.volume > 0) {
+          desiredVolume = Math.max(0.05, Math.min(1, msg.volume));
+        } else if (desiredVolume === null || desiredVolume === 0) {
+          desiredVolume = 1;
+        }
+      } else {
+        desiredVolume = 0;
+      }
       applyAudio(desiredMuted, desiredVolume);
       renderHud(findLargestVideo());
       return Promise.resolve({ ok: true });
@@ -627,18 +848,26 @@
   });
 
   if (document.body) {
+    let moTimer = null;
     new MutationObserver((mutations) => {
       if ((!isPaneMaximized && !isInActiveLayout) || isApplying) return;
+      let relevant = false;
       for (const m of mutations) {
         if (m.target?.id === HUD_ID || m.target?.closest?.(`#${HUD_ID}`)) continue;
-        applyAudio(desiredMuted, desiredVolume);
-        if (isPaneMaximized) {
-          scheduleMaximize();
-        } else {
-          renderHud(findLargestVideo());
-        }
+        relevant = true;
         break;
       }
+      if (!relevant) return;
+      applyAudio(desiredMuted, desiredVolume);
+      if (moTimer) clearTimeout(moTimer);
+      moTimer = setTimeout(() => {
+        moTimer = null;
+        if (isPaneMaximized) {
+          scheduleMaximize();
+        } else if (isInActiveLayout) {
+          renderHud(findLargestVideo());
+        }
+      }, 200);
     }).observe(document.body, { childList: true, subtree: true });
   }
 })();

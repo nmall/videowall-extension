@@ -8,8 +8,62 @@ const controllerWindowId = params.get("controllerWindowId")
 const FILTER_STORAGE_KEY = "videowall.tabPickerFilter";
 
 let myTabId = null;
+
+let soloPaneIndex = null;
+let preSoloMuteSnapshot = null;
+
+async function toggleSoloPane(targetIndex) {
+  if (targetIndex < 0 || targetIndex >= panes.length) return;
+  const targetPane = panes[targetIndex];
+  if (!targetPane?.tabId) return;
+
+  if (soloPaneIndex === targetIndex) {
+    // Turn Solo OFF: restore prior mute/volume state for each pane
+    if (Array.isArray(preSoloMuteSnapshot)) {
+      preSoloMuteSnapshot.forEach((snap, idx) => {
+        if (!panes[idx]) return;
+        panes[idx].muted = Boolean(snap.muted);
+        panes[idx].volume = snap.muted ? 0 : (typeof snap.volume === "number" && snap.volume > 0 ? snap.volume : 1);
+      });
+    }
+    soloPaneIndex = null;
+    preSoloMuteSnapshot = null;
+  } else {
+    // Turn Solo ON (capture prior mute states first if not already in solo)
+    if (!Array.isArray(preSoloMuteSnapshot)) {
+      preSoloMuteSnapshot = panes.map((p) => ({
+        muted: Boolean(p.muted),
+        volume: typeof p.volume === "number" ? p.volume : (p.muted ? 0 : 1)
+      }));
+    }
+    soloPaneIndex = targetIndex;
+    panes.forEach((p, idx) => {
+      if (idx === targetIndex) {
+        p.muted = false;
+        p.volume = typeof p.volume === "number" && p.volume > 0 ? p.volume : 1;
+      } else {
+        p.muted = true;
+        p.volume = 0;
+      }
+    });
+  }
+
+  renderGrid();
+  await Promise.all(
+    panes.map((p) => {
+      if (!p.tabId) return Promise.resolve();
+      return api.runtime.sendMessage({
+        type: "SET_TAB_MUTE",
+        tabId: p.tabId,
+        muted: Boolean(p.muted)
+      }).catch(() => {});
+    })
+  );
+  await notifyActiveLayoutTabs();
+}
+
 function makeEmptyPane(id, tier = "tertiary") {
-  return { id, tier, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0 };
+  return { id, tier, tabId: null, windowId: null, title: "", url: "", muted: true, volume: 0, maximized: false, paused: false };
 }
 
 function getDefaultTiersForLayout(layout, count = 6) {
@@ -116,6 +170,23 @@ function insertBalancedPane(preferredTier = null) {
   panes.splice(insertAt, 0, newPane);
   reindexPanes();
   return insertAt;
+}
+
+
+async function removePaneAtIndex(index) {
+  if (panes.length <= 1 || index < 0 || index >= panes.length) return;
+  const [removed] = panes.splice(index, 1);
+  customColRatios = null;
+  customRowSplits.clear();
+  reindexPanes();
+  updatePromoteDropdowns();
+  applyMuteNonPrimaryPolicy();
+  renderGrid();
+  if (removed?.tabId) {
+    await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: removed.tabId }).catch(() => {});
+  }
+  await notifyActiveLayoutTabs();
+  await syncTileWindows({ reflowOverride: true, raisePaneWindows: true });
 }
 
 function removeBalancedPane() {
@@ -280,7 +351,7 @@ async function flushPendingCommands() {
   for (const cmd of commands) {
     if (cmd.type === "ADD_TAB_TO_LAYOUT") {
       await applyAddTabCommand(cmd);
-    } else if (cmd.type === "LAYOUT_WINDOW_CLOSED") {
+    } else if (cmd.type === "LAYOUT_TAB_CLOSED" || cmd.type === "LAYOUT_WINDOW_CLOSED") {
       handleControllerMessages(cmd);
     }
   }
@@ -294,6 +365,24 @@ function handleControllerMessages(msg) {
     const dstIdx = msg.targetPaneIndex;
     if (srcIdx >= 0 && dstIdx >= 0 && srcIdx < panes.length && dstIdx < panes.length && srcIdx !== dstIdx) {
       swapPanes(srcIdx, dstIdx, dstIdx);
+    }
+  } else if (msg.type === "SOLO_PANE_FROM_WINDOW") {
+    const srcIdx = (msg.sourceTabId ?? msg.tabId) != null
+      ? panes.findIndex((p) => p.tabId === (msg.sourceTabId ?? msg.tabId))
+      : msg.sourcePaneIndex;
+    if (srcIdx >= 0 && srcIdx < panes.length) {
+      void toggleSoloPane(srcIdx);
+    }
+  } else if (msg.type === "WINDOW_PLAYBACK_CHANGED") {
+    const idx = (msg.sourceTabId ?? msg.tabId) != null
+      ? panes.findIndex((p) => p.tabId === (msg.sourceTabId ?? msg.tabId))
+      : msg.paneIndex;
+    if (idx >= 0 && panes[idx]) {
+      const nextPaused = Boolean(msg.paused);
+      if (panes[idx].paused !== nextPaused) {
+        panes[idx].paused = nextPaused;
+        renderGrid();
+      }
     }
   } else if (msg.type === "WINDOW_AUDIO_CHANGED") {
     const idx = msg.sourceTabId != null
@@ -310,6 +399,17 @@ function handleControllerMessages(msg) {
     syncTileWindows({ forceRefreshWindows: true });
   } else if (msg.type === "ADD_TAB_TO_LAYOUT") {
     applyAddTabCommand(msg);
+  } else if (msg.type === "LAYOUT_TAB_CLOSED") {
+    const paneIndex = panes.findIndex((pane) => pane.tabId === msg.tabId);
+    if (paneIndex >= 0) {
+      const tier = panes[paneIndex].tier;
+      panes[paneIndex] = makeEmptyPane(paneIndex, tier);
+      if (soloPaneIndex === paneIndex) {
+        soloPaneIndex = null;
+        preSoloMuteSnapshot = null;
+      }
+      renderGrid();
+    }
   } else if (msg.type === "LAYOUT_WINDOW_CLOSED") {
     const paneIndex = panes.findIndex((pane) =>
       pane.windowId === msg.windowId && (msg.tabId == null || pane.tabId === msg.tabId)
@@ -380,6 +480,10 @@ async function syncTileWindows({ focusTabId = null, addedTabIds = [], forceRefre
     controllerWindowId,
     devicePixelRatio: window.devicePixelRatio,
     layout: layoutSelect.value,
+    customBoundaries: {
+      colRatios: Array.isArray(customColRatios) ? customColRatios : null,
+      rowSplits: Object.fromEntries(customRowSplits.entries())
+    },
     reflow: reflowOverride !== null ? Boolean(reflowOverride) : Boolean(reflowToggle?.checked),
     totalPanes: panes.length,
     slots,
@@ -425,6 +529,7 @@ async function swapPanes(idxA, idxB, focusTargetIdx = null) {
     panes[idxA][key] = panes[idxB][key];
     panes[idxB][key] = tmp;
   }
+  applyMuteNonPrimaryPolicy();
   renderGrid();
 
   const focusTabId = focusTargetIdx != null ? panes[focusTargetIdx]?.tabId : null;
@@ -476,6 +581,197 @@ function lcm(a, b) {
   return Math.max(1, Math.round((a * b) / gcd(a, b)));
 }
 
+
+// Boundary split state (normalized 0..1 ratios) for interactive boundary dragging
+let customColRatios = null; // e.g. [0.50, 0.28] for 3 cols -> widths [50%, 28%, 22%]
+let customRowSplits = new Map(); // key -> array of cumulative ratios in (0, 1)
+
+function getDefaultColumnRatios(layout, counts) {
+  if (layout === "hero-stack") {
+    const weights = [];
+    if (counts.hero > 0) weights.push(3.2);
+    if (counts.secondary > 0) weights.push(1.8);
+    if (counts.tertiary > 0) weights.push(1.4);
+    if (!weights.length) return [1];
+    const sum = weights.reduce((a, b) => a + b, 0);
+    return weights.map((w) => w / sum);
+  }
+  if (layout === "1x2") return [0.5, 0.5];
+  if (layout === "2x1") return [1];
+  if (layout === "3x3") return [1 / 3, 1 / 3, 1 / 3];
+  if (layout === "hero-left") return [1.85 / 2.85, 1 / 2.85];
+  if (layout === "hero-top") return [1 / 3, 1 / 3, 1 / 3];
+  const cols = Math.max(1, Math.round(Math.sqrt(Math.max(1, panes.length))));
+  return Array.from({ length: cols }, () => 1 / cols);
+}
+
+function ensureColumnRatios(layout, counts) {
+  const defaults = getDefaultColumnRatios(layout, counts);
+  if (!Array.isArray(customColRatios) || customColRatios.length !== defaults.length) {
+    customColRatios = defaults;
+  }
+  return customColRatios;
+}
+
+function startBoundaryDrag(e, mode, meta) {
+  e.preventDefault();
+  e.stopPropagation();
+
+  const rect = gridContainer.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+
+  const handleEl = e.currentTarget;
+  handleEl.classList.add("active");
+  document.body.classList.add(mode === "col" ? "resizing-col" : "resizing-row");
+
+  const counts = countTiers(panes);
+  const layout = layoutSelect?.value || "hero-stack";
+  const cols = ensureColumnRatios(layout, counts).slice();
+  const rowKey = meta.rowGroupKey || "default";
+  const rowCount = Math.max(2, meta.rowCount || 2);
+  let rowRatios = customRowSplits.get(rowKey);
+  if (!Array.isArray(rowRatios) || rowRatios.length !== rowCount) {
+    rowRatios = Array.from({ length: rowCount }, () => 1 / rowCount);
+  } else {
+    rowRatios = rowRatios.slice();
+  }
+
+  const onMove = (moveEvent) => {
+    if (mode === "col") {
+      const colIdx = meta.colIndex;
+      if (colIdx < 0 || colIdx >= cols.length - 1) return;
+      const combined = cols[colIdx] + cols[colIdx + 1];
+      const minShare = 0.12;
+      const maxShare = Math.max(minShare, combined - minShare);
+
+      // Compute left edge of colIdx in normalized container space
+      let leftEdge = 0;
+      for (let i = 0; i < colIdx; i++) leftEdge += cols[i];
+      const relX = Math.max(0, Math.min(1, (moveEvent.clientX - rect.left) / rect.width));
+      const nextFirst = Math.max(minShare, Math.min(maxShare, relX - leftEdge));
+      cols[colIdx] = nextFirst;
+      cols[colIdx + 1] = Math.max(minShare, combined - nextFirst);
+
+      customColRatios = cols;
+      gridContainer.style.gridTemplateColumns = cols.map((c) => `${(c * 100).toFixed(2)}%`).join(" ");
+    } else {
+      const rowIdx = meta.rowIndex;
+      const groupTopPx = meta.groupTopPx ?? rect.top;
+      const groupHeightPx = Math.max(40, meta.groupHeightPx ?? rect.height);
+      if (rowIdx < 0 || rowIdx >= rowRatios.length - 1) return;
+
+      const combined = rowRatios[rowIdx] + rowRatios[rowIdx + 1];
+      const minShare = 0.14;
+      const maxShare = Math.max(minShare, combined - minShare);
+
+      let topEdge = 0;
+      for (let i = 0; i < rowIdx; i++) topEdge += rowRatios[i];
+      const relY = Math.max(0, Math.min(1, (moveEvent.clientY - groupTopPx) / groupHeightPx));
+      const nextFirst = Math.max(minShare, Math.min(maxShare, relY - topEdge));
+      rowRatios[rowIdx] = nextFirst;
+      rowRatios[rowIdx + 1] = Math.max(minShare, combined - nextFirst);
+
+      customRowSplits.set(rowKey, rowRatios);
+      renderGrid();
+    }
+  };
+
+  const onUp = async () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    handleEl.classList.remove("active");
+    document.body.classList.remove("resizing-col", "resizing-row");
+    await syncTileWindows({ raisePaneWindows: false });
+  };
+
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+}
+
+function gcd(a, b) {
+  let x = Math.max(1, Math.abs(Math.round(a)));
+  let y = Math.max(1, Math.abs(Math.round(b)));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function lcm(a, b) {
+  return Math.max(1, Math.round((a * b) / gcd(a, b)));
+}
+
+function getRowRatioList(groupKey, count) {
+  const existing = customRowSplits.get(groupKey);
+  if (Array.isArray(existing) && existing.length === count) return existing;
+  return Array.from({ length: Math.max(1, count) }, () => 1 / Math.max(1, count));
+}
+
+
+async function unassignPane(index) {
+  const pane = panes[index];
+  if (!pane) return;
+  const tabId = pane.tabId;
+  const tier = pane.tier;
+  if (soloPaneIndex === index) {
+    soloPaneIndex = null;
+    preSoloMuteSnapshot = null;
+  }
+  panes[index] = makeEmptyPane(index, tier);
+  renderGrid();
+  if (tabId) {
+    await api.runtime.sendMessage({ type: "UNASSIGN_TAB", tabId }).catch(() => {});
+  }
+  await notifyActiveLayoutTabs();
+}
+
+async function deletePaneAt(index) {
+  if (index < 0 || index >= panes.length) return;
+  const removedPane = panes[index];
+  const remaining = panes
+    .filter((_, idx) => idx !== index)
+    .map((p, idx) => ({ ...p, id: idx }));
+
+  let movedToFreePane = false;
+  if (removedPane?.tabId) {
+    const freeIdx = remaining.findIndex((p) => !p.tabId);
+    if (freeIdx >= 0) {
+      remaining[freeIdx] = {
+        ...remaining[freeIdx],
+        id: freeIdx,
+        tabId: removedPane.tabId,
+        windowId: removedPane.windowId ?? remaining[freeIdx].windowId ?? null,
+        title: removedPane.title,
+        url: removedPane.url,
+        muted: removedPane.muted,
+        volume: removedPane.volume,
+        paused: removedPane.paused,
+        maximized: removedPane.maximized
+      };
+      movedToFreePane = true;
+    } else {
+      await api.runtime.sendMessage({ type: "UNASSIGN_TAB", tabId: removedPane.tabId }).catch(() => {});
+    }
+  }
+
+  panes = remaining;
+  if (soloPaneIndex === index) {
+    soloPaneIndex = null;
+    preSoloMuteSnapshot = null;
+  } else if (typeof soloPaneIndex === "number" && soloPaneIndex > index) {
+    soloPaneIndex -= 1;
+  }
+
+  updatePromoteDropdowns();
+  renderGrid();
+  await notifyActiveLayoutTabs();
+  if (movedToFreePane || panes.some((p) => Boolean(p.tabId))) {
+    await syncTileWindows({ forceRefreshWindows: true });
+  }
+}
+
 function renderGrid() {
   gridContainer.innerHTML = "";
 
@@ -484,28 +780,17 @@ function renderGrid() {
   const isHeroStack = currentLayout === "hero-stack";
   gridContainer.className = `layout-${currentLayout}`;
 
+  const colRatios = ensureColumnRatios(currentLayout, counts);
+  const colCount = colRatios.length;
+  gridContainer.style.gridTemplateColumns = colRatios.map((r) => `${(r * 100).toFixed(2)}%`).join(" ");
+
   let totalRowUnits = 6;
-
   if (isHeroStack) {
-    const hasHero = counts.hero > 0;
-    const hasSec = counts.secondary > 0;
-    const hasTert = counts.tertiary > 0;
-
-    // Strictly left-to-right: Hero (biggest) -> Secondary (medium) -> Tertiary (smallest)
-    const colsSpec = [
-      ...(hasHero ? ["3.2fr"] : []),
-      ...(hasSec ? ["1.8fr"] : []),
-      ...(hasTert ? ["1.4fr"] : [])
-    ].join(" ") || "1fr";
-
     totalRowUnits = [counts.hero, counts.secondary, counts.tertiary]
       .filter((n) => n > 0)
-      .reduce((acc, n) => lcm(acc, n), 1);
-
-    gridContainer.style.gridTemplateColumns = colsSpec;
+      .reduce((acc, n) => lcm(acc, n), 1) * 10;
     gridContainer.style.gridTemplateRows = `repeat(${totalRowUnits}, 1fr)`;
   } else {
-    gridContainer.style.gridTemplateColumns = "";
     gridContainer.style.gridTemplateRows = "";
   }
 
@@ -513,42 +798,105 @@ function renderGrid() {
   let secSeen = 0;
   let tertSeen = 0;
 
+  const heroColIdx = counts.hero > 0 ? 0 : -1;
+  const secColIdx = counts.secondary > 0 ? (heroColIdx >= 0 ? heroColIdx + 1 : 0) : -1;
+  const tertColIdx = counts.tertiary > 0 ? ((secColIdx >= 0 ? secColIdx : heroColIdx) >= 0 ? (secColIdx >= 0 ? secColIdx : heroColIdx) + 1 : 0) : -1;
+
+  const heroRows = getRowRatioList("hero-stack:hero", Math.max(1, counts.hero));
+  const secRows = getRowRatioList("hero-stack:secondary", Math.max(1, counts.secondary));
+  const tertRows = getRowRatioList("hero-stack:tertiary", Math.max(1, counts.tertiary));
+
+  function rowSpanFromRatios(ratios, idx, totalUnits) {
+    let startFrac = 0;
+    for (let i = 0; i < idx; i++) startFrac += ratios[i];
+    let endFrac = startFrac + (ratios[idx] ?? (1 / ratios.length));
+    if (idx === ratios.length - 1) endFrac = 1;
+    const startRow = Math.max(1, Math.min(totalUnits, Math.round(startFrac * totalUnits) + 1));
+    const endRow = idx === ratios.length - 1
+      ? totalUnits + 1
+      : Math.max(startRow + 1, Math.min(totalUnits + 1, Math.round(endFrac * totalUnits) + 1));
+    return [startRow, endRow];
+  }
+
   panes.forEach((pane, index) => {
     const paneEl = document.createElement("div");
     paneEl.className = "pane";
     paneEl.dataset.index = index;
     paneEl.dataset.tier = pane.tier || "secondary";
 
-    if (isHeroStack) {
-      const heroCol = counts.hero > 0 ? 1 : 0;
-      const secCol = counts.secondary > 0 ? (heroCol || 0) + 1 : 0;
-      const tertCol = counts.tertiary > 0 ? (secCol || heroCol || 0) + 1 : 0;
+    let assignedColIdx = index % Math.max(1, colCount);
+    let canResizeRight = assignedColIdx < colCount - 1;
+    let rowDragMeta = null;
 
+    if (isHeroStack) {
       if (pane.tier === "hero") {
-        const heroCount = Math.max(1, counts.hero);
-        const span = Math.max(1, Math.floor(totalRowUnits / heroCount));
-        const startRow = heroSeen * span + 1;
-        const endRow = heroSeen === heroCount - 1 ? totalRowUnits + 1 : startRow + span;
-        heroSeen += 1;
-        paneEl.style.gridColumn = `${heroCol}`;
-        paneEl.style.gridRow = `${startRow} / ${endRow}`;
+        const idxInTier = heroSeen++;
+        assignedColIdx = heroColIdx;
+        canResizeRight = assignedColIdx < colCount - 1;
+        const [rStart, rEnd] = rowSpanFromRatios(heroRows, idxInTier, totalRowUnits);
+        paneEl.style.gridColumn = `${assignedColIdx + 1}`;
+        paneEl.style.gridRow = `${rStart} / ${rEnd}`;
+        if (idxInTier < counts.hero - 1) {
+          rowDragMeta = {
+            rowGroupKey: "hero-stack:hero",
+            rowCount: counts.hero,
+            rowIndex: idxInTier
+          };
+        }
       } else if (pane.tier === "tertiary") {
-        const tertCount = Math.max(1, counts.tertiary);
-        const span = Math.max(1, Math.floor(totalRowUnits / tertCount));
-        const startRow = tertSeen * span + 1;
-        const endRow = tertSeen === tertCount - 1 ? totalRowUnits + 1 : startRow + span;
-        tertSeen += 1;
-        paneEl.style.gridColumn = `${tertCol}`;
-        paneEl.style.gridRow = `${startRow} / ${endRow}`;
+        const idxInTier = tertSeen++;
+        assignedColIdx = tertColIdx;
+        canResizeRight = assignedColIdx < colCount - 1;
+        const [rStart, rEnd] = rowSpanFromRatios(tertRows, idxInTier, totalRowUnits);
+        paneEl.style.gridColumn = `${assignedColIdx + 1}`;
+        paneEl.style.gridRow = `${rStart} / ${rEnd}`;
+        if (idxInTier < counts.tertiary - 1) {
+          rowDragMeta = {
+            rowGroupKey: "hero-stack:tertiary",
+            rowCount: counts.tertiary,
+            rowIndex: idxInTier
+          };
+        }
       } else {
-        const secCount = Math.max(1, counts.secondary);
-        const span = Math.max(1, Math.floor(totalRowUnits / secCount));
-        const startRow = secSeen * span + 1;
-        const endRow = secSeen === secCount - 1 ? totalRowUnits + 1 : startRow + span;
-        secSeen += 1;
-        paneEl.style.gridColumn = `${secCol}`;
-        paneEl.style.gridRow = `${startRow} / ${endRow}`;
+        const idxInTier = secSeen++;
+        assignedColIdx = secColIdx;
+        canResizeRight = assignedColIdx < colCount - 1;
+        const [rStart, rEnd] = rowSpanFromRatios(secRows, idxInTier, totalRowUnits);
+        paneEl.style.gridColumn = `${assignedColIdx + 1}`;
+        paneEl.style.gridRow = `${rStart} / ${rEnd}`;
+        if (idxInTier < counts.secondary - 1) {
+          rowDragMeta = {
+            rowGroupKey: "hero-stack:secondary",
+            rowCount: counts.secondary,
+            rowIndex: idxInTier
+          };
+        }
       }
+    }
+
+    if (canResizeRight && colCount > 1) {
+      const rightHandle = document.createElement("div");
+      rightHandle.className = "pane-resize-handle pane-resize-handle-right";
+      rightHandle.title = "Drag to resize column boundary";
+      rightHandle.addEventListener("pointerdown", (ev) => {
+        startBoundaryDrag(ev, "col", { colIndex: assignedColIdx });
+      });
+      paneEl.appendChild(rightHandle);
+    }
+
+    if (rowDragMeta) {
+      const bottomHandle = document.createElement("div");
+      bottomHandle.className = "pane-resize-handle pane-resize-handle-bottom";
+      bottomHandle.title = "Drag to resize vertical boundary";
+      bottomHandle.addEventListener("pointerdown", (ev) => {
+        const containerRect = gridContainer.getBoundingClientRect();
+        startBoundaryDrag(ev, "row", {
+          ...rowDragMeta,
+          groupTopPx: containerRect.top,
+          groupHeightPx: containerRect.height
+        });
+      });
+      paneEl.appendChild(bottomHandle);
     }
 
     paneEl.addEventListener("dragover", (e) => {
@@ -578,46 +926,181 @@ function renderGrid() {
     const actions = document.createElement("div");
     actions.className = "overlay-actions";
 
-    promoteTargets.forEach((targetIdx) => {
-      if (targetIdx < panes.length && targetIdx !== index) {
-        const pBtn = document.createElement("button");
-        pBtn.className = "btn-promote";
-        pBtn.textContent = `⇄ P${targetIdx + 1}`;
-        pBtn.title = `Promote & Swap with Pane ${targetIdx + 1} and Focus`;
-        pBtn.onclick = () => swapPanes(index, targetIdx, targetIdx);
-        actions.appendChild(pBtn);
-      }
-    });
-
     const pickBtn = document.createElement("button");
-    pickBtn.textContent = "📺 Tab";
+    pickBtn.textContent = "📺";
     pickBtn.title = "Assign Video Tab";
     pickBtn.onclick = () => openTabPicker(index);
 
-    const reloadBtn = document.createElement("button");
-    reloadBtn.textContent = "🔄";
-    reloadBtn.title = "Reload Video Tab";
-    reloadBtn.onclick = () => {
+    const playPausePaneBtn = document.createElement("button");
+    const isPanePaused = Boolean(pane.paused);
+    playPausePaneBtn.textContent = isPanePaused ? "▶" : "⏸";
+    playPausePaneBtn.title = isPanePaused ? "Play Pane Video" : "Pause Pane Video";
+    playPausePaneBtn.disabled = !pane.tabId;
+    playPausePaneBtn.onclick = async () => {
       if (!pane.tabId) return;
-      api.runtime.sendMessage({ type: "RELOAD_TAB", tabId: pane.tabId }).catch(() => {});
+      const nextPaused = !pane.paused;
+      pane.paused = nextPaused;
+      const action = nextPaused ? "pause" : "play";
+      playPausePaneBtn.textContent = nextPaused ? "▶" : "⏸";
+      playPausePaneBtn.title = nextPaused ? "Play Pane Video" : "Pause Pane Video";
+      await api.runtime.sendMessage({
+        type: "TOGGLE_PLAY_PAUSE_ALL",
+        tabIds: [pane.tabId],
+        action
+      }).catch(() => {});
+      renderGrid();
+    };
+
+    const maxPaneBtn = document.createElement("button");
+    const isPaneMax = Boolean(pane.maximized);
+    maxPaneBtn.textContent = isPaneMax ? "🗗" : "⛶";
+    maxPaneBtn.title = isPaneMax ? "Unmaximize Pane" : "Maximize Pane";
+    maxPaneBtn.disabled = !pane.tabId;
+    if (isPaneMax) {
+      maxPaneBtn.style.borderColor = "#38bdf8";
+      maxPaneBtn.style.background = "rgba(56, 189, 248, 0.22)";
+    }
+    maxPaneBtn.onclick = async () => {
+      if (!pane.tabId) return;
+      const nextMax = !pane.maximized;
+      pane.maximized = nextMax;
+      await api.runtime.sendMessage({
+        type: "SET_TAB_MAXIMIZED",
+        tabId: pane.tabId,
+        enabled: nextMax,
+        overlay: {
+          paneIndex: index,
+          promoteTargets,
+          paneCount: panes.length,
+          muted: Boolean(pane.muted),
+          volume: typeof pane.volume === "number" ? pane.volume : (pane.muted ? 0 : 1)
+        }
+      }).catch(() => {});
+      renderGrid();
+    };
+
+    const mutePaneBtn = document.createElement("button");
+    mutePaneBtn.textContent = pane.muted ? "🔇" : "🔊";
+    mutePaneBtn.title = pane.muted ? "Unmute Pane Audio" : "Mute Pane Audio";
+    mutePaneBtn.disabled = !pane.tabId;
+    mutePaneBtn.onclick = async () => {
+      if (!pane.tabId) return;
+      const nextMuted = !pane.muted;
+      pane.muted = nextMuted;
+      if (!nextMuted && (!pane.volume || pane.volume <= 0)) {
+        pane.volume = 1;
+      }
+      if (nextMuted) {
+        pane.volume = 0;
+      }
+      await api.runtime.sendMessage({
+        type: "SET_TAB_MUTE",
+        tabId: pane.tabId,
+        muted: nextMuted,
+        volume: pane.volume
+      }).catch(() => {});
+      renderGrid();
+    };
+
+    const soloPaneBtn = document.createElement("button");
+    const isSoloed = soloPaneIndex === index;
+    soloPaneBtn.textContent = isSoloed ? "🎧 On" : "🎧";
+    soloPaneBtn.title = isSoloed
+      ? "Exit Solo (Restore Previous Mute States)"
+      : "Solo This Pane (Unmute This, Mute Others)";
+    soloPaneBtn.disabled = !pane.tabId;
+    if (isSoloed) {
+      soloPaneBtn.style.borderColor = "#38bdf8";
+      soloPaneBtn.style.background = "rgba(56, 189, 248, 0.22)";
+    }
+    soloPaneBtn.onclick = () => toggleSoloPane(index);
+
+    const priorityPromoteBtns = [];
+    promoteTargets.forEach((targetIdx) => {
+      if (targetIdx < panes.length && targetIdx !== index) {
+        const pBtn = document.createElement("button");
+        pBtn.className = "btn-promote btn-promote-priority";
+        pBtn.textContent = `⇄ P${targetIdx + 1}`;
+        pBtn.title = `Promote / Swap Pane ${index + 1} with Pane ${targetIdx + 1}`;
+        pBtn.disabled = !pane.tabId;
+        pBtn.style.borderColor = "rgba(56, 189, 248, 0.55)";
+        pBtn.style.background = "rgba(56, 189, 248, 0.14)";
+        pBtn.style.color = "#e0f2fe";
+        pBtn.style.fontWeight = "600";
+        pBtn.onclick = () => {
+          swapPanes(index, targetIdx, targetIdx);
+        };
+        priorityPromoteBtns.push(pBtn);
+      }
+    });
+
+    const moreWrap = document.createElement("div");
+    moreWrap.style.position = "relative";
+    moreWrap.style.display = "inline-block";
+
+    const moreBtn = document.createElement("button");
+    moreBtn.textContent = "⋯";
+    moreBtn.title = "Reload / Unassign / Remove Pane";
+
+    const moreMenu = document.createElement("div");
+    moreMenu.className = "pane-more-menu";
+    moreMenu.style.display = "none";
+    moreMenu.style.position = "absolute";
+    moreMenu.style.right = "0";
+    moreMenu.style.top = "100%";
+    moreMenu.style.marginTop = "4px";
+    moreMenu.style.zIndex = "50";
+    moreMenu.style.background = "#18181b";
+    moreMenu.style.border = "1px solid rgba(255,255,255,0.18)";
+    moreMenu.style.borderRadius = "6px";
+    moreMenu.style.padding = "4px";
+    moreMenu.style.flexDirection = "column";
+    moreMenu.style.gap = "2px";
+    moreMenu.style.minWidth = "130px";
+
+    const reloadBtn = document.createElement("button");
+    reloadBtn.textContent = "↻ Reload Tab";
+    reloadBtn.disabled = !pane.tabId;
+    reloadBtn.onclick = () => {
+      moreMenu.style.display = "none";
+      if (pane.tabId) api.tabs.reload(pane.tabId).catch(() => {});
     };
 
     const removeFromLayoutBtn = document.createElement("button");
-    removeFromLayoutBtn.textContent = "✕";
-    removeFromLayoutBtn.title = "Remove from Layout (Keep Window Open)";
-    removeFromLayoutBtn.onclick = async () => {
-      const removedTabId = pane.tabId;
-      const keepTier = pane.tier;
-      panes[index] = makeEmptyPane(index, keepTier);
-      renderGrid();
-      if (removedTabId) {
-        await api.runtime.sendMessage({ type: "UNMAXIMIZE_TAB", tabId: removedTabId }).catch(() => {});
-      }
-      await notifyActiveLayoutTabs();
-      await syncTileWindows({ raisePaneWindows: true });
+    removeFromLayoutBtn.textContent = "⏏ Unassign Tab";
+    removeFromLayoutBtn.disabled = !pane.tabId;
+    removeFromLayoutBtn.onclick = () => {
+      moreMenu.style.display = "none";
+      unassignPane(index);
     };
 
-    actions.append(pickBtn, reloadBtn, removeFromLayoutBtn);
+    const deletePaneBtn = document.createElement("button");
+    deletePaneBtn.textContent = "✕ Delete Pane";
+    deletePaneBtn.onclick = () => {
+      moreMenu.style.display = "none";
+      deletePaneAt(index);
+    };
+
+    moreMenu.append(reloadBtn, removeFromLayoutBtn, deletePaneBtn);
+
+    moreBtn.onclick = (e) => {
+      e.stopPropagation();
+      const isOpen = moreMenu.style.display === "flex";
+      document.querySelectorAll(".pane-more-menu").forEach((m) => { m.style.display = "none"; });
+      moreMenu.style.display = isOpen ? "none" : "flex";
+    };
+
+    moreWrap.append(moreBtn, moreMenu);
+    const reloadPaneBtn = document.createElement("button");
+    reloadPaneBtn.textContent = "↻";
+    reloadPaneBtn.title = "Reload Pane & Re-inject Overlay";
+    reloadPaneBtn.disabled = !pane.tabId;
+    reloadPaneBtn.onclick = async () => {
+      if (!pane.tabId) return;
+      await api.runtime.sendMessage({ type: "RELOAD_PANE_TAB", tabId: pane.tabId }).catch(() => {});
+    };
+
+    actions.append(...priorityPromoteBtns, pickBtn, playPausePaneBtn, maxPaneBtn, mutePaneBtn, soloPaneBtn, reloadPaneBtn, moreWrap);
     header.append(badge, actions);
     paneEl.appendChild(header);
 
@@ -821,6 +1304,22 @@ async function openTabPicker(paneIndex) {
 }
 
 function setMuteAll(muted) {
+  if (!muted && muteNonPrimaryEnabled) {
+    const primaryIdx = getPrimaryPaneIndex();
+    panes.forEach((pane, idx) => {
+      if (!pane.tabId) return;
+      const shouldMute = idx !== primaryIdx;
+      pane.muted = shouldMute;
+      pane.volume = shouldMute ? 0 : 1;
+      api.runtime.sendMessage({
+        type: "SET_TAB_MUTE",
+        tabId: pane.tabId,
+        muted: shouldMute
+      }).catch(() => {});
+    });
+    renderGrid();
+    return;
+  }
   panes.forEach((pane) => {
     if (!pane.tabId) return;
     pane.muted = Boolean(muted);
@@ -838,6 +1337,262 @@ function setMuteAll(muted) {
   renderGrid();
 }
 
+
+const CUSTOM_LAYOUTS_KEY = "videowall.customLayouts.v1";
+const DEFAULT_LAYOUT_KEY = "videowall.defaultLayout.v1";
+const MUTE_NON_PRIMARY_KEY = "videowall.muteNonPrimary.v1";
+
+let customLayouts = {};
+let savedDefaultLayout = "hero-stack";
+let muteNonPrimaryEnabled = false;
+
+function getPrimaryPaneIndex() {
+  const heroIdx = panes.findIndex((p) => p.tier === "hero");
+  return heroIdx >= 0 ? heroIdx : 0;
+}
+
+function applyMuteNonPrimaryPolicy() {
+  if (!muteNonPrimaryEnabled) return;
+  const primaryIdx = getPrimaryPaneIndex();
+  panes.forEach((pane, idx) => {
+    if (!pane.tabId) return;
+    const shouldMute = idx !== primaryIdx;
+    if (pane.muted !== shouldMute) {
+      pane.muted = shouldMute;
+      pane.volume = shouldMute ? 0 : (pane.volume > 0 ? pane.volume : 1);
+      api.runtime.sendMessage({
+        type: "SET_TAB_MUTE",
+        tabId: pane.tabId,
+        muted: shouldMute
+      }).catch(() => {});
+    }
+  });
+}
+
+async function loadSavedPreferences() {
+  try {
+    const raw = await api.storage?.local?.get([CUSTOM_LAYOUTS_KEY, DEFAULT_LAYOUT_KEY, MUTE_NON_PRIMARY_KEY]);
+    if (raw?.[CUSTOM_LAYOUTS_KEY] && typeof raw[CUSTOM_LAYOUTS_KEY] === "object") {
+      customLayouts = raw[CUSTOM_LAYOUTS_KEY];
+    }
+    if (typeof raw?.[DEFAULT_LAYOUT_KEY] === "string" && raw[DEFAULT_LAYOUT_KEY]) {
+      savedDefaultLayout = raw[DEFAULT_LAYOUT_KEY];
+    }
+    if (typeof raw?.[MUTE_NON_PRIMARY_KEY] === "boolean") {
+      muteNonPrimaryEnabled = raw[MUTE_NON_PRIMARY_KEY];
+    }
+  } catch (_) {}
+}
+
+async function persistCustomLayouts() {
+  try {
+    await api.storage?.local?.set({ [CUSTOM_LAYOUTS_KEY]: customLayouts });
+  } catch (_) {}
+}
+
+async function persistDefaultLayout(val) {
+  savedDefaultLayout = val;
+  try {
+    await api.storage?.local?.set({ [DEFAULT_LAYOUT_KEY]: val });
+  } catch (_) {}
+}
+
+async function persistMuteNonPrimary(val) {
+  muteNonPrimaryEnabled = Boolean(val);
+  try {
+    await api.storage?.local?.set({ [MUTE_NON_PRIMARY_KEY]: muteNonPrimaryEnabled });
+  } catch (_) {}
+}
+
+function refreshLayoutSelectors() {
+  if (!layoutSelect) return;
+  const currentVal = layoutSelect.value;
+  const builtInOptions = [
+    { value: "hero-stack", label: "Hero + 2 Sec + 3 Tert (16:9)" },
+    { value: "2x2", label: "2x2 Grid" },
+    { value: "1x2", label: "1x2 Side-by-Side" },
+    { value: "2x1", label: "2x1 Stacked" },
+    { value: "3x3", label: "3x3 Grid" },
+    { value: "hero-left", label: "Hero Left" },
+    { value: "hero-top", label: "Hero Top" }
+  ];
+
+  const customNames = Object.keys(customLayouts).sort((a, b) => a.localeCompare(b));
+  layoutSelect.innerHTML = "";
+  builtInOptions.forEach((opt) => {
+    const o = document.createElement("option");
+    o.value = opt.value;
+    o.textContent = opt.label;
+    layoutSelect.appendChild(o);
+  });
+
+  customNames.forEach((name) => {
+    const o = document.createElement("option");
+    o.value = `custom:${name}`;
+    o.textContent = `★ ${name}`;
+    layoutSelect.appendChild(o);
+  });
+
+  const validValues = new Set(Array.from(layoutSelect.options).map((o) => o.value));
+  layoutSelect.value = validValues.has(currentVal) ? currentVal : "hero-stack";
+
+  const defaultSelect = document.getElementById("default-layout-select");
+  if (defaultSelect) {
+    defaultSelect.innerHTML = "";
+    builtInOptions.forEach((opt) => {
+      const o = document.createElement("option");
+      o.value = opt.value;
+      o.textContent = opt.label;
+      defaultSelect.appendChild(o);
+    });
+    customNames.forEach((name) => {
+      const o = document.createElement("option");
+      o.value = `custom:${name}`;
+      o.textContent = `★ ${name}`;
+      defaultSelect.appendChild(o);
+    });
+    defaultSelect.value = validValues.has(savedDefaultLayout) ? savedDefaultLayout : "hero-stack";
+  }
+
+  const listEl = document.getElementById("saved-layouts-list");
+  if (listEl) {
+    listEl.innerHTML = "";
+    if (!customNames.length) {
+      const empty = document.createElement("div");
+      empty.className = "pane-meta";
+      empty.textContent = "No custom layouts saved yet.";
+      listEl.appendChild(empty);
+    } else {
+      customNames.forEach((name) => {
+        const row = document.createElement("div");
+        row.className = "saved-layout-item";
+
+        const titleSpan = document.createElement("span");
+        titleSpan.className = "saved-layout-item-name";
+        titleSpan.textContent = name;
+
+        const actions = document.createElement("div");
+        actions.className = "saved-layout-actions";
+
+        const loadBtn = document.createElement("button");
+        loadBtn.type = "button";
+        loadBtn.textContent = "Load";
+        loadBtn.onclick = async () => {
+          layoutSelect.value = `custom:${name}`;
+          await applySelectedLayout(`custom:${name}`);
+        };
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.textContent = "✕";
+        delBtn.title = "Delete custom layout";
+        delBtn.onclick = async () => {
+          delete customLayouts[name];
+          await persistCustomLayouts();
+          if (savedDefaultLayout === `custom:${name}`) {
+            await persistDefaultLayout("hero-stack");
+          }
+          if (layoutSelect.value === `custom:${name}`) {
+            layoutSelect.value = "hero-stack";
+            await applySelectedLayout("hero-stack");
+          }
+          refreshLayoutSelectors();
+        };
+
+        actions.append(loadBtn, delBtn);
+        row.append(titleSpan, actions);
+        listEl.appendChild(row);
+      });
+    }
+  }
+}
+
+async function applySelectedLayout(val) {
+  customColRatios = null;
+  customRowSplits.clear();
+
+  if (val.startsWith("custom:")) {
+    const name = val.slice("custom:".length);
+    const def = customLayouts[name];
+    if (def && Array.isArray(def.tiers) && def.tiers.length > 0) {
+      gridContainer.className = "layout-hero-stack";
+      panes = def.tiers.map((tier, idx) => {
+        const existing = panes[idx];
+        return existing
+          ? { ...existing, id: idx, tier }
+          : makeEmptyPane(idx, tier);
+      });
+      if (Array.isArray(def.colRatios)) {
+        customColRatios = def.colRatios.slice();
+      }
+      if (def.rowSplits && typeof def.rowSplits === "object") {
+        customRowSplits = new Map(Object.entries(def.rowSplits));
+      }
+      reindexPanes();
+      updatePromoteDropdowns();
+      applyMuteNonPrimaryPolicy();
+      renderGrid();
+      await syncTileWindows({ raisePaneWindows: true });
+      return;
+    }
+  }
+
+  gridContainer.className = `layout-${val}`;
+  gridContainer.style.gridTemplateColumns = "";
+  gridContainer.style.gridTemplateRows = "";
+
+  const requiredCount =
+    val === "3x3" ? 9 :
+    val === "hero-stack" ? 6 :
+    (val === "1x2" || val === "2x1") ? 2 : 4;
+
+  const assignedTiers = getDefaultTiersForLayout(val, Math.max(panes.length, requiredCount));
+  panes = panes.map((pane, idx) => ({
+    ...pane,
+    id: idx,
+    tier: assignedTiers[idx] || "secondary"
+  }));
+  while (panes.length < requiredCount) {
+    insertBalancedPane();
+  }
+  reindexPanes();
+  updatePromoteDropdowns();
+  applyMuteNonPrimaryPolicy();
+  renderGrid();
+  await syncTileWindows({ raisePaneWindows: true });
+}
+
+function addPaneToColumn(targetTier) {
+  const validTier = ["hero", "secondary", "tertiary"].includes(targetTier) ? targetTier : "secondary";
+  const newPane = makeEmptyPane(panes.length, validTier);
+  const tierOrder = { hero: 0, secondary: 1, tertiary: 2 };
+  const targetRank = tierOrder[validTier];
+  let insertAt = panes.length;
+  for (let i = 0; i < panes.length; i++) {
+    const r = tierOrder[panes[i].tier] ?? 1;
+    if (r > targetRank) {
+      insertAt = i;
+      break;
+    }
+  }
+  panes.splice(insertAt, 0, newPane);
+  customColRatios = null;
+  customRowSplits.clear();
+  reindexPanes();
+  updatePromoteDropdowns();
+  applyMuteNonPrimaryPolicy();
+  renderGrid();
+}
+
+function closeAllMenus() {
+  document.querySelectorAll(".menu-popover").forEach((pop) => {
+    pop.hidden = true;
+  });
+  document.querySelectorAll(".menu-trigger").forEach((btn) => {
+    btn.setAttribute("aria-expanded", "false");
+  });
+}
+
 function bindGlobalEvents() {
   if (tabFilterInput) {
     tabFilterInput.addEventListener("input", (e) => {
@@ -852,31 +1607,7 @@ function bindGlobalEvents() {
     addAllTabsBtn.addEventListener("click", handleAddAllFilteredTabs);
   }
 
-  layoutSelect.onchange = async (e) => {
-    const val = e.target.value;
-    gridContainer.className = `layout-${val}`;
-    gridContainer.style.gridTemplateColumns = "";
-    gridContainer.style.gridTemplateRows = "";
-
-    const requiredCount =
-      val === "3x3" ? 9 :
-      val === "hero-stack" ? 6 :
-      (val === "1x2" || val === "2x1") ? 2 : 4;
-
-    const assignedTiers = getDefaultTiersForLayout(val, Math.max(panes.length, requiredCount));
-    panes = panes.map((pane, idx) => ({
-      ...pane,
-      id: idx,
-      tier: assignedTiers[idx] || "secondary"
-    }));
-    while (panes.length < requiredCount) {
-      insertBalancedPane();
-    }
-    reindexPanes();
-    updatePromoteDropdowns();
-    renderGrid();
-    await syncTileWindows({ raisePaneWindows: true });
-  };
+  layoutSelect.onchange = async (e) => applySelectedLayout(e.target.value);
 
   if (reflowToggle) {
     reflowToggle.onchange = async () => {
@@ -915,8 +1646,7 @@ function bindGlobalEvents() {
   };
 
   document.getElementById("btn-unload-all").onclick = async () => {
-    const restored = await api.runtime.sendMessage({ type: "RESTORE_LAYOUT" }).catch(() => null);
-    if (!restored?.ok) return;
+    await api.runtime.sendMessage({ type: "RESTORE_LAYOUT" }).catch(() => null);
     panes.forEach((pane, idx) => {
       panes[idx] = makeEmptyPane(idx, pane.tier);
     });
@@ -925,6 +1655,132 @@ function bindGlobalEvents() {
   };
 
   document.getElementById("btn-close-modal").onclick = () => modal.close();
+
+  let allMaximizedState = false;
+  document.getElementById("btn-toggle-maximize-all")?.addEventListener("click", async () => {
+    allMaximizedState = !allMaximizedState;
+    panes.forEach((p) => {
+      if (p.tabId) p.maximized = allMaximizedState;
+    });
+    renderGrid();
+    const btn = document.getElementById("btn-toggle-maximize-all");
+    if (btn) {
+      btn.textContent = allMaximizedState ? "🗗 Unmax All" : "⛶ Max All";
+    }
+    const entries = panes
+      .map((p, idx) => p.tabId ? ({
+        tabId: p.tabId,
+        overlay: {
+          paneIndex: idx,
+          promoteTargets,
+          paneCount: panes.length,
+          muted: Boolean(p.muted),
+          volume: typeof p.volume === "number" ? p.volume : (p.muted ? 0 : 1)
+        }
+      }) : null)
+      .filter(Boolean);
+    await api.runtime.sendMessage({
+      type: "SET_MAXIMIZE_ALL",
+      enabled: allMaximizedState,
+      entries
+    }).catch(() => {});
+  });
+
+
+  const menuPairs = [
+    ["btn-menu-panes", "menu-panes"],
+    ["btn-menu-layouts", "menu-layouts"],
+    ["btn-menu-session", "menu-session"]
+  ];
+  menuPairs.forEach(([btnId, popId]) => {
+    const trigger = document.getElementById(btnId);
+    const popover = document.getElementById(popId);
+    if (!trigger || !popover) return;
+    trigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = popover.hidden;
+      closeAllMenus();
+      popover.hidden = !willOpen;
+      trigger.setAttribute("aria-expanded", String(willOpen));
+    });
+  });
+
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".menu-wrap")) {
+      closeAllMenus();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeAllMenus();
+    }
+  });
+
+  document.getElementById("btn-add-col-hero")?.addEventListener("click", async () => {
+    addPaneToColumn("hero");
+    await syncTileWindows({ raisePaneWindows: true });
+  });
+  document.getElementById("btn-add-col-secondary")?.addEventListener("click", async () => {
+    addPaneToColumn("secondary");
+    await syncTileWindows({ raisePaneWindows: true });
+  });
+  document.getElementById("btn-add-col-tertiary")?.addEventListener("click", async () => {
+    addPaneToColumn("tertiary");
+    await syncTileWindows({ raisePaneWindows: true });
+  });
+
+  document.getElementById("btn-save-custom-layout")?.addEventListener("click", async () => {
+    const input = document.getElementById("custom-layout-name");
+    const rawName = (input?.value || "").trim();
+    if (!rawName) return;
+    customLayouts[rawName] = {
+      tiers: panes.map((p) => p.tier || "secondary"),
+      colRatios: Array.isArray(customColRatios) ? customColRatios.slice() : null,
+      rowSplits: Object.fromEntries(customRowSplits.entries())
+    };
+    await persistCustomLayouts();
+    refreshLayoutSelectors();
+    layoutSelect.value = `custom:${rawName}`;
+    if (input) input.value = "";
+  });
+
+  document.getElementById("btn-set-default-layout")?.addEventListener("click", async () => {
+    const defaultSelect = document.getElementById("default-layout-select");
+    if (!defaultSelect?.value) return;
+    await persistDefaultLayout(defaultSelect.value);
+    refreshLayoutSelectors();
+  });
+
+  document.getElementById("btn-play-pause-all")?.addEventListener("click", () => {
+    const activePanes = panes.filter((p) => Boolean(p.tabId));
+    const tabIds = activePanes.map((p) => p.tabId);
+    if (!tabIds.length) return;
+    const anyPlaying = activePanes.some((p) => !p.paused);
+    const action = anyPlaying ? "pause" : "play";
+    const nextPaused = action === "pause";
+    activePanes.forEach((p) => {
+      p.paused = nextPaused;
+    });
+    const btn = document.getElementById("btn-play-pause-all");
+    if (btn) {
+      btn.textContent = nextPaused ? "▶ Play All" : "⏸ Pause All";
+    }
+    renderGrid();
+    api.runtime.sendMessage({ type: "TOGGLE_PLAY_PAUSE_ALL", tabIds, action }).catch(() => {});
+  });
+
+  const muteNonPrimaryEl = document.getElementById("mute-except-primary-toggle");
+  if (muteNonPrimaryEl) {
+    muteNonPrimaryEl.checked = muteNonPrimaryEnabled;
+    muteNonPrimaryEl.onchange = async () => {
+      await persistMuteNonPrimary(muteNonPrimaryEl.checked);
+      if (muteNonPrimaryEl.checked) {
+        applyMuteNonPrimaryPolicy();
+        renderGrid();
+      }
+    };
+  }
 }
 
 init();
